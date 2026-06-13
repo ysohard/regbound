@@ -1,161 +1,61 @@
-<div align="center">
-<h1>DBConformer</h1>
-<h3>Dual-Branch Convolutional Transformer for EEG Decoding</h3>
+# DBConformer
 
-[Ziwei Wang](https://scholar.google.com/citations?user=fjlXqvQAAAAJ&hl=en)<sup>1</sup>, [Hongbin Wang](https://github.com/WangHongbinary)<sup>1</sup>, [Tianwang Jia](https://github.com/TianwangJia)<sup>1</sup>, [Xingyi He](https://github.com/BAY040210)<sup>1</sup>, [Siyang Li](https://scholar.google.com/citations?user=5GFZxIkAAAAJ&hl=en)<sup>1</sup>, and [Dongrui Wu](https://scholar.google.com/citations?user=UYGzCPEAAAAJ&hl=en)<sup>1 :email:</sup>
+## 1. 项目目标
 
-<sup>1</sup> School of Artificial Intelligence and Automation, Huazhong University of Science and Technology
+构建一个可复现的机器学习/深度学习实验项目模板，统一项目结构与执行方式，便于后续所有项目快速复用与协作。
 
-(<sup>:email:</sup>) Corresponding Author
+## 2. 目录说明
 
-[![DBConformer](https://img.shields.io/badge/Paper-DBConformer-2b9348.svg?logo=IEEE)](https://ieeexplore.ieee.org/document/11215634)&nbsp;
-[![Supplementary](https://img.shields.io/badge/Supplementary-DBConformer-2b9348.svg?logo=IEEE)](https://drive.google.com/file/d/1BswpJ8kJ_laORqA63xPCxhWpetxT9-3u/view?usp=sharing)&nbsp;
+| 目录/文件 | 职责 |
+| --- | --- |
+| `README.md` | 记录项目目标、安装步骤、运行方式、数据来源、目录职责。 |
+| `data/` | 保存原始与中间数据；`data/raw/` 只读，`data/processed/` 存放清洗/中间结果。 |
+| `src/` | 可复用核心代码（库式模块），如配置、数据处理、模型、通用工具函数。 |
+| `scripts/` | 训练、评测、绘图、流水线脚本的入口（解析参数并调用 `src/`）。 |
+| `results/` | 存放实验产物：图表、表格、日志摘要。 |
+| `tests/` | 最小化可运行测试与持续性检查。 |
 
-</div>
+## 3. 安装步骤
 
-> This repository contains the implementation of our paper: [**"DBConformer: Dual-Branch Convolutional Transformer for EEG Decoding"**, serving as a **benchmark codebase**](https://ieeexplore.ieee.org/document/11215634) for EEG decoding models. We implemented and fairly evaluated 13 state-of-the-art EEG decoding models, including CNN-based, CNN-Transformer hybrid, and CNN-Mamba hybrid EEG decoding models.
+```bash
+# 1) 创建并激活虚拟环境（任选其一）
+python -m venv .venv
+source .venv/bin/activate
 
-## Overview
-
-📰 News: **DBConformer** has been accepted for publication in the [**IEEE Journal of Biomedical and Health Informatics (IEEE JBHI)**](https://ieeexplore.ieee.org/document/11215634). Congratulations! 🎉
-
-📰 News: The original EEG trials of our seizure dataset CHSZ are now publicly available on [Zenodo](https://zenodo.org/records/19333249).
-
-📰 News: We've released the [supplementary material](https://drive.google.com/file/d/1BswpJ8kJ_laORqA63xPCxhWpetxT9-3u/view?usp=sharing) for DBConformer.
-
-📰 News! We've reproduced and added three recent EEG decoding baseline models, including [MSVTNet](https://ieeexplore.ieee.org/abstract/document/10652246), [MSCFormer](https://www.nature.com/articles/s41598-025-96611-5), and [TMSA-Net](https://www.sciencedirect.com/science/article/pii/S1746809424012473).
-
-**DBConformer**, a **dual-branch convolutional Transformer** network tailored for EEG decoding:
-
-- **T-Conformer**: Captures temporal dependencies
-- **S-Conformer**: Models spatial patterns
-- A **lightweight channel attention module** further refines spatial representations by assigning data-driven importance to EEG channels
-
-<div align="center">
-<img width="1120" height="477" alt="image" src="https://github.com/user-attachments/assets/71de7f6e-3dcc-4deb-9a00-382235081111" />
-</div>
-
-## Features
-
-- 🔀 **Dual-branch parallel design** for symmetric spatio-temporal modeling
-- 🧩 **Plug-and-play channel attention** for data-driven channel weighting
-- 📈 **Strong generalization** across CO, CV, and LOSO settings
-- 💡 **Interpretable** aligned well with sensorimotor priors in MI
-- 🧮 8× fewer parameters than large CNN-Transformer baselines (e.g., EEG Conformer)
-
-Comparison of network architectures among CNNs (EEGNet, SCNN, DCNN, etc), traditional serial Conformers (EEG Conformer, CTNet, etc), and the proposed DBConformer. DBConformer has two branches that parallel capture temporal and spatial characteristics.
-
-<div align="center">
-  <img width="553" height="453" alt="image" src="https://github.com/user-attachments/assets/f819600d-27de-460e-a82a-4f7e5322e168" />
-</div>
-
-## Code Structure
-```
-DBConformer/
-│
-├── DBConformer_CO.py       # Main script for Chronological Order (CO) scenario
-├── DBConformer_CV.py       # Main script for Cross-Validation (CV) scenario
-├── DBConformer_LOSO.py     # Main script for Leave-One-Subject-Out (LOSO) scenario
-│
-├── models/                 # Model architectures (DBConformer and baselines)
-│   ├── DBConformer.py      # Dual-branch Convolutional Transformer (Ours)
-│   ├── EEGNet.py           # Classic CNN model
-│   ├── SCNN.py             # Classic CNN model
-│   ├── DCNN.py             # Classic CNN model
-│   ├── FBCNet.py           # Frequency-aware CNN model
-│   ├── ADFCNN.py           # Two-branch CNN model
-│   ├── IFNet.py            # Frequency-aware CNN model
-│   ├── EEGWaveNet.py       # Multi-scale CNN model
-│   ├── SlimSeiz.py         # Serial CNN-Mamba baseline
-│   ├── CTNet.py            # Serial CNN-Transformer baseline
-│   ├── MSVTNet.py          # Serial CNN-Transformer baseline
-│   ├── MSCFormer.py        # Serial CNN-Transformer baseline
-│   ├── TMSA-Net.py         # Serial CNN-Transformer baseline
-│   └── EEGConformer.py     # Serial CNN-Transformer baseline
-│
-├── data/                   # Dataset
-│   ├── BNCI2014001/
-│   └── ...
-│
-├── utils/                  # Helper functions and common utilities
-│   ├── data_utils.py           # EEG preprocessing, etc
-│   ├── alg_utils.py           # Euclidean Alignment, etc
-│   ├── network.py        # Backbone definition
-│   └── ...
-│
-└── README.md
+# 2) 安装依赖
+pip install -r requirements.txt
 ```
 
-## Baselines
-Ten EEG decoding models were reproduced and compared with the proposed DBConformer in this paper. DBConformer achieves the **state-of-the-art performance**.
+> 依赖文件可使用 `requirements.txt`，也可根据项目改为 `environment.yml` 或 `pyproject.toml`。
 
-- CNNs: EEGNet, SCNN, DCNN, FBCNet, ADFCNN, IFNet, EEGWaveNet
-- Serial Conformers: CTNet, EEG Conformer 
-- CNN-Mamba: SlimSeiz
+## 4. 运行命令示例
 
-<img width="1148" height="686" alt="image" src="https://github.com/user-attachments/assets/9a66891b-5a3c-4574-a28d-3c82cd007906" />
+```bash
+# 训练
+python scripts/train.py --experiment-name baseline
 
-## Datasets
-DBConformer is evaluated on **MI classification** and **seizure detection** tasks. MI datasets can be downloaded from [MOABB](https://moabb.neurotechx.com), and [NICU dataset](https://zenodo.org/record/4940267). The processed BNCI2014001 dataset can be found in [MVCNet](https://github.com/wzwvv/MVCNet).
+# 评测
+python scripts/evaluate.py --experiment-name baseline
 
-- Motor Imagery:
-  - BNCI2014001
-  - BNCI2014004
-  - Zhou2016
-  - Blankertz2007
-  - BNCI2014002
-- Seizure Detection:
-  - CHSZ
-  - NICU
+# 绘图
+python scripts/plot.py --input results/tables --output results/figures
 
-## Experimental Scenarios
-DBConformer supports four standard EEG decoding paradigms:
-
-- **CO (Chronological Order):** Within-subject, EEG trials were partitioned strictly based on temporal sequence, with the first 80% used for training and the remaining 20% for testing.
-- **CV (Cross-Validation):** Within-subject, stratified 5-fold validation. The data partitions were structured chronologically while maintaining class-balance.
-- **LOSO (Leave-One-Subject-Out):** Cross-subject generalization evaluation. EEG trials from one subject were reserved for testing, while all other subjects’ trials were combined for training.
-- **CD (Cross-Dataset)**: Cross-dataset generalization evaluation. Training and testing were performed on distinct EEG datasets, e.g., training on BNCI2014001 and testing on BNCI2014004. The CD results are shown in Table S1 of the supplementary material.
-
-## Visualizations
-### Effect of Dual-Branch Modeling
-To further evaluate the impact of dual-branch architecture, we conducted feature visualization experiments using t-SNE. Features extracted by T-Conformer (temporal branch only) and DBConformer (dual-branch) were compared on four MI datasets.
-
-<img width="1387" alt="image" src="https://github.com/user-attachments/assets/d6d8a8eb-bdf5-4b69-9dca-459f46d9cb8c" />
-
-### Visualization of Spatio-Temporal Self-Attention
-To further examine the interpretability of DBConformer, we visualized the self-attention matrices learned in both temporal and spatial branches on BNCI2014001, BNCI2014002, and OpenBMI datasets.
-
-<img width="914" height="741" alt="image" src="https://github.com/user-attachments/assets/4e610689-2b74-4de6-b17e-66ac705e0762" />
-
-### Interpretability of Channel Attention
-To investigate the interpretability of the proposed channel attention module, we visualized the attention scores assigned to each EEG channel across 32 trials (a batch) from four MI datasets. BNCI2014004 were excluded from this analysis, as it only contains C3, Cz, and C4 channels and therefore lacks spatial coverage for attention comparison.
-
-<img width="1384" alt="image" src="https://github.com/user-attachments/assets/efebf73d-ea1c-46a8-8287-e5a2a0d352a7" />
-
-### Sensitivity Analysis on Architectural Design
-We further conducted a sensitivity analysis to explore how architectural design affects the DBConformer performance.
-
-<img width="1319" height="304" alt="image" src="https://github.com/user-attachments/assets/11e78ef8-d610-438c-8357-391c86c38fb5" />
-
----
-
-## 📄 Citation
-If you find this work helpful, please consider citing our paper:
-```
-@Article{wang2025dbconformer,
-  author  = {Ziwei Wang and Hongbin Wang and Tianwang Jia and Xingyi He and Siyang Li and Dongrui Wu},
-  journal = {IEEE Journal of Biomedical and Health Informatics},
-  title   = {{DBConformer}: Dual-branch convolutional {Transformer} for {EEG} decoding},
-  year    = {2026},
-  number  = {5},
-  pages   = {4134--4147},
-  volume  = {30},
-}
-
+# 串联流程（可按需编辑参数）
+bash scripts/run_pipeline.sh
 ```
 
-## 🙌 Acknowledgments
+## 5. 数据来源说明
 
-Special thanks to the source code of EEG decoding models: [EEGNet](https://github.com/vlawhern/arl-eegmodels), [IFNet](https://github.com/Jiaheng-Wang/IFNet), [EEG Conformer](https://github.com/eeyhsong/EEG-Conformer), [FBCNet](https://github.com/ravikiran-mane/FBCNet), [CTNet](https://github.com/snailpt/CTNet), [ADFCNN](https://github.com/UM-Tao/ADFCNN-MI), [EEGWaveNet](https://github.com/IoBT-VISTEC/EEGWaveNet), [SlimSeiz](https://github.com/guoruilu/SlimSeiz), [MSVTNet](https://ieeexplore.ieee.org/abstract/document/10652246), [MSCFormer](https://www.nature.com/articles/s41598-025-96611-5), and [TMSA-Net](https://www.sciencedirect.com/science/article/pii/S1746809424012473).
+请在本仓库外部或单独的数据存储中准备数据源，下载后仅放入 `data/raw/`。
 
-We appreciate your interest and patience. Feel free to raise issues or pull requests for questions or improvements.
+- `data/raw/`：原始数据（只读）
+- `data/processed/`：清洗/特征化后的中间数据
+- 避免在仓库中提交敏感数据、个人隐私数据或未经授权的数据文件。
+
+## 6. 约定说明（请遵守）
+
+1. `src/` 作为库，`scripts/` 作为入口，`scripts/` 不应承载核心算法逻辑。
+2. 所有路径统一定义在 `src/config.py`，避免在代码中硬编码绝对路径。
+3. `data/raw/` 只读；处理输出都写入 `data/processed/`。
+4. `results/` 下的输出按实验名称/日期分目录保存，避免覆盖。
+5. `.gitignore` 包含大文件、密钥、缓存、虚拟环境、`data/raw/`、`data/processed/`、`results/logs/` 等。

@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+.env
+data/raw/
+data/processed/
+results/logs/
+*.ckpt
+*.pth
+*.pt
+*.h5
+*.npz
+*.npy
+.DS_Store
+*.ipynb_checkpoints/
