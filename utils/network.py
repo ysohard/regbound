@@ -13,10 +13,6 @@ from models.EEGNet import EEGNet_feature, EEGNet
 from models.FC import FC, FC_xy, FC_wave, FC_wave_xy, FC_xy_2l
 from models.DeepConvNet import DeepConvNet
 from models.ShallowConvNet import ShallowConvNet
-try:
-    from models.ShallowConvNet_V2 import ShallowConvNetV2
-except Exception:
-    from models.ShallowConvNet import ShallowConvNet as ShallowConvNetV2
 from models.EEGNeX import EEGNeX
 from models.IFNetV2 import IFNet  # IFNetV2
 from models.FBCNet import FBCNet
@@ -24,10 +20,6 @@ from models.ADFCNN import ADFCNN
 from models.Conformer import Conformer
 from models.FBMSNet import FBMSNet
 from models.DBConformer import DBConformer
-try:
-    from models.DBConformer_V2 import DBConformerV2
-except Exception:
-    from models.DBConformer import DBConformer as DBConformerV2
 from models.CTNet import CTNet
 try:
     from models.IFMambaNet import IFMambaNet
@@ -70,7 +62,7 @@ def backbone_net_ifnet(args, return_type='xy'):
 
 
 def backbone_net_scnn_v2(args, return_type='xy'):
-    netF = ShallowConvNetV2(Chans=args.chn, Samples=args.time_sample_num, dropoutRate=args.dropout_rate, midDim=40)
+    netF, _ = backbone_net_shallow(args, return_type='y')
     if return_type == 'y':
         netC = FC(args.feature_deep_dim, args.class_num)
     elif return_type == 'xy':
@@ -136,7 +128,7 @@ def backbone_net_dbconformer(args):
     return netF
 
 def backbone_net_dbconformer_plot(args):
-    netF = DBConformerV2(args, emb_size=args.emb_size, tem_depth=args.transformer_depth_tem, chn_depth=args.transformer_depth_chn, chn=args.chn, n_classes=args.class_num)  # TODO
+    netF = DBConformer(args, emb_size=args.emb_size, tem_depth=args.transformer_depth_tem, chn_depth=args.transformer_depth_chn, chn=args.chn, n_classes=args.class_num)  # TODO
     return netF
 
 
