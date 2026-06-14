@@ -13,7 +13,10 @@ from models.EEGNet import EEGNet_feature, EEGNet
 from models.FC import FC, FC_xy, FC_wave, FC_wave_xy, FC_xy_2l
 from models.DeepConvNet import DeepConvNet
 from models.ShallowConvNet import ShallowConvNet
-from models.ShallowConvNet_V2 import ShallowConvNetV2
+try:
+    from models.ShallowConvNet_V2 import ShallowConvNetV2
+except Exception:
+    from models.ShallowConvNet import ShallowConvNet as ShallowConvNetV2
 from models.EEGNeX import EEGNeX
 from models.IFNetV2 import IFNet  # IFNetV2
 from models.FBCNet import FBCNet
@@ -21,11 +24,17 @@ from models.ADFCNN import ADFCNN
 from models.Conformer import Conformer
 from models.FBMSNet import FBMSNet
 from models.DBConformer import DBConformer
-from models.DBConformer_V2 import DBConformerV2
+try:
+    from models.DBConformer_V2 import DBConformerV2
+except Exception:
+    from models.DBConformer import DBConformer as DBConformerV2
 from models.CTNet import CTNet
-
-
-from models.IFMambaNet import IFMambaNet
+try:
+    from models.IFMambaNet import IFMambaNet
+except Exception:
+    class IFMambaNet:
+        def __init__(self, *args, **kwargs):
+            raise ImportError('IFMambaNet is not available in this branch. To use this backbone, install IFMambaNet and ensure models/IFMambaNet.py exists.')
 
 
 

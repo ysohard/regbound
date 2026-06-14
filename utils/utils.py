@@ -16,17 +16,27 @@ from torch.utils.data.sampler import WeightedRandomSampler
 import moabb
 from sklearn import preprocessing
 import mne
-import learn2learn as l2l
 from sklearn.metrics import balanced_accuracy_score, accuracy_score, roc_auc_score
 from scipy.linalg import fractional_matrix_power
-from learn2learn.data.transforms import NWays, KShots, LoadData
 import torch.fft as fft
+
+try:
+    import learn2learn as l2l
+    from learn2learn.data.transforms import NWays, KShots, LoadData
+except Exception:
+    l2l = None
+    NWays = KShots = LoadData = None
 
 from utils.alg_utils import EA, EA_online
 from utils.aug_utils import leftrightflipping_transform
 
-from moabb.datasets import BNCI2014001, BNCI2014002, BNCI2014008, BNCI2014009, BNCI2015003, BNCI2015004, EPFLP300, \
-    BNCI2014004, BNCI2015001
+try:
+    from moabb.datasets import BNCI2014_001 as BNCI2014001, BNCI2014_002 as BNCI2014002, BNCI2014_004 as BNCI2014004, \
+        BNCI2014_008 as BNCI2014008, BNCI2014_009 as BNCI2014009, BNCI2015_001 as BNCI2015001, BNCI2015_003 as BNCI2015003, \
+        BNCI2015_004 as BNCI2015004, EPFLP300
+except ImportError:
+    from moabb.datasets import BNCI2014001, BNCI2014002, BNCI2014008, BNCI2014009, BNCI2015003, BNCI2015004, EPFLP300, \
+        BNCI2014004, BNCI2015001
 from moabb.paradigms import MotorImagery, P300
 
 
@@ -664,6 +674,8 @@ def data_loader(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
 
     # for meta/few-shot
     if 'MAML' in args.method:
+        if l2l is None:
+            raise ImportError('learn2learn is required when args.method contains "MAML".')
         train_dataset = l2l.data.MetaDataset(data_src)
         dset_loaders['source-meta'] = l2l.data.TaskDataset(train_dataset,
                                            task_transforms=[
@@ -765,6 +777,8 @@ def data_loader_within(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
 
     # for meta/few-shot
     if 'MAML' in args.method:
+        if l2l is None:
+            raise ImportError('learn2learn is required when args.method contains "MAML".')
         train_dataset = l2l.data.MetaDataset(data_src)
         dset_loaders['source-meta'] = l2l.data.TaskDataset(train_dataset,
                                            task_transforms=[

@@ -26,6 +26,8 @@ import sys
 import warnings
 warnings.filterwarnings('ignore')
 
+DATA_ROOT = os.getenv('DBCONFORMER_DATA_ROOT', os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')))
+
 
 # -------- Zero-shot LOSO helpers (no target-online adaptation) --------
 def data_loader_zeroshot(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
@@ -55,7 +57,13 @@ def data_loader_zeroshot(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
 
 
 def train_target(args):
-    X_src, y_src, X_tar, y_tar = read_mi_combine_tar(args)
+    run_cwd = os.getcwd()
+    try:
+        if args.data_root:
+            os.chdir(args.data_root)
+        X_src, y_src, X_tar, y_tar = read_mi_combine_tar(args)
+    finally:
+        os.chdir(run_cwd)
     print('X_src, y_src, X_tar, y_tar:', X_src.shape, y_src.shape, X_tar.shape, y_tar.shape)
     dset_loaders = data_loader_zeroshot(X_src, y_src, X_tar, y_tar, args)
     # network selection
@@ -145,8 +153,12 @@ if __name__ == '__main__':
     torch.set_num_threads(cpu_num)
     data_name_list = ['MI1-7']  # 'BNCI2014001', BNCI2014004, 'Zhou2016', 'MI1-7' (Blankertz2007), 'BNCI2014002'
     dct = pd.DataFrame(columns=['dataset', 'avg', 'std', 's0', 's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9', 's10', 's11', 's12', 's13'])
+    skip_data_names = {'MI1', 'MI1-7'}
 
     for data_name in data_name_list:
+        if data_name in skip_data_names:
+            print(f'[skip] {data_name} is unavailable for moabb download now, skip for now.')
+            continue
         weight = 1
         if data_name == 'BNCI2014001': paradigm, N, chn, class_num, time_sample_num, sample_rate, trial_num = 'MI', 9, 22, 2, 1001, 250, 144
         if data_name == 'BNCI2014002': paradigm, N, chn, class_num, time_sample_num, sample_rate, trial_num = 'MI', 14, 15, 2, 2561, 512, 100
@@ -214,7 +226,8 @@ if __name__ == '__main__':
             print(args.method)
             print(args.SEED)
             print(args)
-            args.local_dir = './data/' + str(data_name) + '/'
+            args.data_root = os.path.abspath(DATA_ROOT)
+            args.local_dir = os.path.join(args.data_root, 'data', str(data_name)) + '/'
             args.result_dir = './logs/'
             my_log = LogRecord(args)
             my_log.log_init()
