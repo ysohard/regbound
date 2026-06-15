@@ -45,6 +45,7 @@ def backbone_net(args, return_type='y'):
                           F2=F2,
                           dropoutRate=args.dropoutRate,  # TODO: 0.25 in within, 0.5 in cross-subject
                           norm_rate=0.5)
+    args.feature_deep_dim = netF.F2 * (args.time_sample_num // (4 * 8))
     if return_type == 'y':
         netC = FC(args.feature_deep_dim, args.class_num)
     elif return_type == 'xy':
@@ -173,6 +174,7 @@ def backbone_net_deep(args, return_type='y'):
                        input_time=args.time_sample_num,
                        batch_norm=True,
                        batch_norm_alpha=0.1)
+    args.feature_deep_dim = netF.n_outputs
     if return_type == 'y':
         netC = FC(args.feature_deep_dim, args.class_num)
     elif return_type == 'xy':
@@ -191,6 +193,7 @@ def backbone_net_shallow(args, return_type='y'):
                           input_time=args.time_sample_num,
                           batch_norm=True,
                           batch_norm_alpha=0.1)
+    args.feature_deep_dim = netF.n_outputs
     if return_type == 'y':
         netC = FC(args.feature_deep_dim, args.class_num)
     elif return_type == 'xy':

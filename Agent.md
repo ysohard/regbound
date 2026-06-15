@@ -16,7 +16,7 @@
 > 所有代码运行都在远端服务器上执行，包含 smoke 测试、训练、推理、评估。
 
 - 在本地触发前，先连接服务器：
-  - `ssh -p 11121 root@connect.westb.seetacloud.com`
+  - `ssh -p 16791 root@connect.westc.seetacloud.com`
 - 服务器登录密码（按顺序单独一行保存）：
   - `密码: egvQjxGjFvtU`
 
