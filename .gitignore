@@ -16,3 +16,7 @@ papers/
 *.npy
 .DS_Store
 *.ipynb_checkpoints/
+
+# MCID zero-shot exploration scratch (kept local, not part of the codebase)
+docs/
+scripts/diagnostics/mcid_*_probe.py
