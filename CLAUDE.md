@@ -1,16 +1,30 @@
 # CLAUDE.md (DBConformer)
 
-本文件是本项目的执行规范，默认继承上层目录的写代码习惯。
+本文件是本项目的执行规范。
 
 ## 适用范围
 - 对本仓库 `DBConformer` 的所有代码修改、运行和实验管理生效。
 - 任何命令、实验、调试与模型训练均按以下规则执行。
 
-## 基本约定（继承上层）
-- 以问题驱动、先理解再改。
-- 只改动与任务直接相关的内容。
-- 不做无关重构。
-- 用最小改动解决问题。
+## 代码基本约定（严格遵守）
+
+### 1. Clarify Before Coding
+- State assumptions explicitly; if uncertain, ask rather than guess.
+- When the request is ambiguous, present multiple interpretations instead of silently picking one.
+- A brief planning exchange should precede any non-trivial implementation.
+
+### 2. Simplicity First
+- Do not over-engineer. No error handling for scenarios that can't happen, no abstractions for single-use code, no "flexibility" nobody asked for.
+- Test: would a senior engineer call this overcomplicated? If yes, simplify.
+
+### 3. Surgical Changes
+- Change only what was requested. No drive-by refactoring or "improving" adjacent code.
+- Prefer minimal diffs, small commits, backward-compatible and rollback-safe edits.
+
+### 4. Goal-Driven Execution
+- Transform imperative instructions into declarative goals with verification loops.
+- Define precise inputs, outputs, and failure modes up front.
+- Define verifiable success criteria and representative tests before starting — define "done" before building.
 
 ## 远端服务器运行指引（必读）
 > 所有代码运行都在远端服务器上执行，包含 smoke 测试、训练、推理、评估。
