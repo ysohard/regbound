@@ -1,6 +1,6 @@
-# Agent.md (DBConformer)
+# CLAUDE.md (DBConformer)
 
-本文件是本项目的执行规范，默认继承上层目录的写代码习惯：`/Users/pojichou/Documents/AIWorkspace/CLAUDE.md`。
+本文件是本项目的执行规范，默认继承上层目录的写代码习惯。
 
 ## 适用范围
 - 对本仓库 `DBConformer` 的所有代码修改、运行和实验管理生效。
@@ -16,9 +16,11 @@
 > 所有代码运行都在远端服务器上执行，包含 smoke 测试、训练、推理、评估。
 
 - 在本地触发前，先连接服务器：
-  - `ssh -p 16791 root@connect.westc.seetacloud.com`
-- 服务器登录密码（按顺序单独一行保存）：
-  - `密码: egvQjxGjFvtU`
+  - `ssh ubuntu@10.204.102.53`
+- 服务器登录信息（按顺序单独一行保存）：
+  - `用户: ubuntu`
+  - `IP: 10.204.102.53`
+  - `密码: kk12345678`
 
 - 规则：
   - 不允许在本地直接运行项目脚本。
