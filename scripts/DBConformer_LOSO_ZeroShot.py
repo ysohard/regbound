@@ -225,11 +225,15 @@ def train_target(args):
         if args.backbone != 'FBCNet' and args.backbone != 'Conformer' and args.backbone != 'DBConformer':
             optimizer_c.step()
         if iter_num % interval_iter == 0 or iter_num == max_iter:
-            base_network.eval()
-            acc_t_te, _ = cal_acc_comb(dset_loaders["Target"], base_network, args=args)  # strict zero-shot
-            log_str = 'Task: {}, Iter:{}/{}; Acc = {:.2f}%'.format(args.task_str, int(iter_num // len(dset_loaders["source"])), int(max_iter // len(dset_loaders["source"])), acc_t_te)
+            # Fair zero-shot model selection: do NOT score the target during
+            # training (no test-set peeking, no implicit best-epoch selection).
+            # Log the source training loss for progress only. The target is
+            # evaluated once after training at the fixed final epoch -- a
+            # pre-committed operating point, identical for every backbone.
+            log_str = 'Task: {}, Iter:{}/{}; Train Loss = {:.4f}'.format(args.task_str, int(iter_num // len(dset_loaders["source"])), int(max_iter // len(dset_loaders["source"])), classifier_loss.item())
             args.log.record(log_str)
-            base_network.train()
+    base_network.eval()
+    acc_t_te, _ = cal_acc_comb(dset_loaders["Target"], base_network, args=args)  # strict zero-shot, final epoch only
     print('Test Acc = {:.2f}%'.format(acc_t_te))
     print('saving model...')
     if not os.path.exists('./runs/' + str(args.data_name) + '/'):
