@@ -127,6 +127,8 @@ def build_args(data_name, backbone, cli_args):
     args.manifold_rank = getattr(cli_args, 'manifold_rank', 8)
     args.manifold_rho_rel = getattr(cli_args, 'manifold_rho_rel', 0.05)
     args.manifold_source = getattr(cli_args, 'manifold_source', 'between_subject')
+    args.chanmix_at = getattr(cli_args, 'chanmix_at', False)
+    args.chanmix_rho = getattr(cli_args, 'chanmix_rho', 0.1)
     return args
 
 
@@ -259,6 +261,43 @@ def manifold_perturb_train(model, x, y, criterion, U, rho, n_iter):
     return (x_orig + (delta @ Ut).view(shape)).detach()
 
 
+def chanmix_perturb_train(model, x, y, criterion, rho, n_iter):
+    """AT against channel-MIXING (covariance-drift) perturbations: x -> (I+E)x,
+    with a per-sample E in R^{CxC}, ||E||_F <= rho, PGD ascending on E.
+
+    First principles: cross-subject EEG shift is a MULTIPLICATIVE, trial-dependent
+    channel mixing of the spatial covariance (montage / impedance / head geometry),
+    and the model's adversarial sensitivity concentrates in exactly this C^2
+    channel-mix group -- not in candidate A's additive mean-offset subspace
+    (h2_manifold_projection_cov: R_chanmix >> additive R_A). So unlike isotropic
+    L_inf or the additive manifold, this attacks/defends the geometry the threat
+    actually lives in. No source basis is needed: the full C^2 group is the target.
+    Strict zero-shot: E is crafted only on SOURCE batches; the target is never
+    perturbed and no target statistic is fitted.
+    """
+    if rho == 0.0:
+        return x
+    shape = x.shape                                       # (N, 1, C, T) for DBConformer
+    N, _, C, T = shape
+    xs = x.detach().reshape(N, C, T)
+    alpha = 2.0 * rho / n_iter
+    was_training = model.training
+    model.eval()                                          # craft without dropout noise, then restore
+    E = torch.zeros(N, C, C, device=x.device)
+    for _ in range(n_iter):
+        E = E.detach().requires_grad_(True)
+        x_adv = (xs + torch.einsum('nij,njt->nit', E, xs)).reshape(shape)
+        _, out = model(x_adv)
+        loss = criterion(out, y)
+        grad = torch.autograd.grad(loss, E)[0]
+        E = E.detach() + alpha * grad.sign()
+        enorm = E.reshape(N, -1).norm(dim=1).clamp_min(1e-8)
+        E = (E * (rho / enorm).clamp(max=1.0).reshape(N, 1, 1)).detach()   # project onto Frobenius ball
+    if was_training:
+        model.train()
+    return (xs + torch.einsum('nij,njt->nit', E, xs)).reshape(shape).detach()
+
+
 def data_loader_zeroshot(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
     dset_loaders = {}
     train_bs = args.batch_size
@@ -345,6 +384,10 @@ def train_target(args):
         args.manifold_rho = args.manifold_rho_rel * per_sample_l2
         args.log.record('[manifold-AT] source={} rank={} rho={:.4f} (rho_rel={} x per-sample-L2={:.4f})'.format(
             args.manifold_source, args.manifold_rank, args.manifold_rho, args.manifold_rho_rel, per_sample_l2))
+    if getattr(args, 'chanmix_at', False):
+        # No source basis needed: the full C^2 channel-mix group is the perturbation set.
+        args.log.record('[chanmix-AT] rho={} (Frobenius budget on per-sample channel-mix E in R^{}x{})'.format(
+            args.chanmix_rho, args.chn, args.chn))
     iter_num = 0
     base_network.train()
     while iter_num < max_iter:
@@ -365,6 +408,9 @@ def train_target(args):
         elif getattr(args, 'manifold_at', False):
             inputs_source = manifold_perturb_train(base_network, inputs_source, labels_source,
                                                    criterion, args.manifold_U, args.manifold_rho, args.adv_iter)
+        elif getattr(args, 'chanmix_at', False):
+            inputs_source = chanmix_perturb_train(base_network, inputs_source, labels_source,
+                                                  criterion, args.chanmix_rho, args.adv_iter)
         features_source, outputs_source = base_network(inputs_source)
         classifier_loss = criterion(outputs_source, labels_source)
         optimizer_f.zero_grad()
@@ -435,6 +481,10 @@ if __name__ == '__main__':
                         help='Manifold L2 budget as fraction of per-sample signal L2 norm.')
     parser.add_argument('--manifold-source', default='between_subject', choices=['between_subject', 'random'],
                         help='between_subject = candidate A; random = orthonormal random-subspace CONTROL.')
+    parser.add_argument('--chanmix-at', action='store_true',
+                        help='Channel-mixing AT: perturb x -> (I+E)x, E in R^{CxC}, ||E||_F<=rho (strict zero-shot, source-only).')
+    parser.add_argument('--chanmix-rho', type=float, default=0.1,
+                        help='Frobenius-norm budget on the per-sample channel-mix matrix E.')
     cli_args = parser.parse_args()
     if cli_args.gpu_id is None and cli_args.legacy_gpu_id is not None:
         cli_args.gpu_id = cli_args.legacy_gpu_id

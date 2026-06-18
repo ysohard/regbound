@@ -81,13 +81,34 @@ def fgsm_pgd(model, x: torch.Tensor, y: torch.Tensor, eps: float, n_iter: int, a
     return x_adv.detach()
 
 
+def chanmix_pgd(model, x: torch.Tensor, y: torch.Tensor, rho: float, n_iter: int, alpha: float) -> torch.Tensor:
+    """Untargeted channel-MIXING attack: x -> (I+E)x, per-trial E in R^{CxC},
+    ||E||_F <= rho. PGD ascends on E (n_iter==1 == single step). This is the
+    covariance-drift threat the cross-subject geometry actually lives in -- the
+    legitimate arena for channel-mix AT (vs isotropic L_inf which spends budget
+    on dimensions the model is not sensitive to)."""
+    crit = nn.CrossEntropyLoss()
+    x_orig = x.detach()                                   # (N, C, T)
+    N, C, T = x_orig.shape
+    E = torch.zeros(N, C, C, device=x.device)
+    for _ in range(n_iter):
+        E = E.detach().requires_grad_(True)
+        x_adv = x_orig + torch.einsum('nij,njt->nit', E, x_orig)
+        loss = crit(logits_of(model, x_adv), y)
+        grad = torch.autograd.grad(loss, E)[0]
+        E = E.detach() + alpha * grad.sign()
+        enorm = E.reshape(N, -1).norm(dim=1).clamp_min(1e-8)
+        E = E * (rho / enorm).clamp(max=1.0).reshape(N, 1, 1)   # project onto Frobenius ball radius rho
+    return (x_orig + torch.einsum('nij,njt->nit', E, x_orig)).detach()
+
+
 def softmax_conf(logits: np.ndarray) -> np.ndarray:
     e = np.exp(logits - logits.max(axis=1, keepdims=True))
     p = e / e.sum(axis=1, keepdims=True)
     return p.max(axis=1)
 
 
-def run_fold(dataset, backbone, idt, seed, ckpt, cli_args, eps_list, n_iter, alpha_frac):
+def run_fold(dataset, backbone, idt, seed, ckpt, cli_args, eps_list, n_iter, alpha_frac, attack="linf"):
     args = build_args(dataset, backbone, cli_args)
     args.idt = idt
     args.SEED = seed
@@ -117,10 +138,16 @@ def run_fold(dataset, backbone, idt, seed, ckpt, cli_args, eps_list, n_iter, alp
 
     per_eps = {}
     for eps_rel in eps_list:
-        eps = eps_rel * sigma
-        if eps == 0.0:
+        if eps_rel == 0.0:
             adv_logits = clean_logits
+        elif attack == "chanmix":
+            # eps_rel is the Frobenius budget rho on E (no signal-std scaling needed).
+            alpha = alpha_frac * eps_rel if n_iter > 1 else eps_rel
+            x_adv = chanmix_pgd(net, x, y, eps_rel, n_iter, alpha)
+            with torch.no_grad():
+                adv_logits = logits_of(net, x_adv).cpu().numpy()
         else:
+            eps = eps_rel * sigma
             alpha = alpha_frac * eps if n_iter > 1 else eps
             x_adv = fgsm_pgd(net, x, y, eps, n_iter, alpha)
             with torch.no_grad():
@@ -145,9 +172,12 @@ def main() -> None:
     p.add_argument("--backbone", default="DBConformer")
     p.add_argument("--seeds", default="1")
     p.add_argument("--gpu-id", default=None)
-    p.add_argument("--eps", default="0,0.005,0.01,0.02,0.05,0.1", help="L_inf budgets relative to signal std.")
-    p.add_argument("--n-iter", type=int, default=1, help="1=FGSM; >1=PGD iterations.")
-    p.add_argument("--alpha-frac", type=float, default=0.25, help="PGD step size as fraction of eps.")
+    p.add_argument("--eps", default="0,0.005,0.01,0.02,0.05,0.1",
+                   help="Budgets per step: L_inf eps relative to signal std (linf), or Frobenius rho on E (chanmix).")
+    p.add_argument("--n-iter", type=int, default=1, help="1=single-step (FGSM); >1=PGD iterations.")
+    p.add_argument("--alpha-frac", type=float, default=0.25, help="PGD step size as fraction of the budget.")
+    p.add_argument("--attack", default="linf", choices=["linf", "chanmix"],
+                   help="linf = isotropic L_inf FGSM/PGD; chanmix = channel-mixing x->(I+E)x attack (the arena for chanmix-AT).")
     cli = p.parse_args()
 
     runs_dir = Path(cli.runs_dir).resolve()
@@ -156,7 +186,8 @@ def main() -> None:
     seeds = [int(x) for x in cli.seeds.split(",")]
     eps_list = [float(x) for x in cli.eps.split(",")]
     cli_args = make_cli_args(os.path.abspath(cli.data_root), cli.gpu_id)
-    attack = "FGSM" if cli.n_iter == 1 else f"PGD{cli.n_iter}"
+    prefix = "chanmix" if cli.attack == "chanmix" else ""
+    attack = prefix + ("FGSM" if cli.n_iter == 1 else f"PGD{cli.n_iter}")
 
     rows = []
     for dataset in [d.strip() for d in cli.datasets.split(",") if d.strip()]:
@@ -165,7 +196,7 @@ def main() -> None:
             print(f"[skip] no checkpoints for {dataset}", flush=True)
             continue
         print(f"[load] {dataset}: {len(jobs)} checkpoints, attack={attack}", flush=True)
-        folds = [run_fold(dataset, cli.backbone, idt, seed, ckpt, cli_args, eps_list, cli.n_iter, cli.alpha_frac)
+        folds = [run_fold(dataset, cli.backbone, idt, seed, ckpt, cli_args, eps_list, cli.n_iter, cli.alpha_frac, cli.attack)
                  for idt, seed, ckpt in jobs]
 
         subj = np.concatenate([np.full(len(f["correct_clean"]), f["subject"]) for f in folds])
