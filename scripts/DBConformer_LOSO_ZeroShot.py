@@ -114,15 +114,151 @@ def build_args(data_name, backbone, cli_args):
     args.max_epoch = cli_args.max_epoch
     args.data_env = 'gpu' if torch.cuda.is_available() and cli_args.gpu_id is not None else 'local'
     args.device = torch.device('cuda' if args.data_env == 'gpu' else 'cpu')
-    if args.data_env == 'gpu':
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(cli_args.gpu_id)
     args.data_root = os.path.abspath(cli_args.data_root)
     args.local_dir = os.path.join(args.data_root, 'data', str(data_name)) + '/'
     args.result_dir = cli_args.log_dir
+    args.dump_outputs = getattr(cli_args, 'dump_outputs', False)
+    args.dump_dir = getattr(cli_args, 'dump_dir', 'results/h2_zeroshot_dumps')
+    args.runs_dir = getattr(cli_args, 'runs_dir', 'runs')
+    args.adv_train = getattr(cli_args, 'adv_train', False)
+    args.adv_eps = getattr(cli_args, 'adv_eps', 0.02)
+    args.adv_iter = getattr(cli_args, 'adv_iter', 7)
+    args.manifold_at = getattr(cli_args, 'manifold_at', False)
+    args.manifold_rank = getattr(cli_args, 'manifold_rank', 8)
+    args.manifold_rho_rel = getattr(cli_args, 'manifold_rho_rel', 0.05)
+    args.manifold_source = getattr(cli_args, 'manifold_source', 'between_subject')
     return args
 
 
 # -------- Zero-shot LOSO helpers (no target-online adaptation) --------
+def collect_target_outputs(loader, model, args):
+    """Per-trial target softmax probs + labels for selective-prediction (H2) analysis.
+
+    Mirrors cal_acc_comb's forward path exactly so the dumped probabilities match
+    the reported zero-shot accuracy. Strict zero-shot: a pure forward pass on the
+    source-trained model, no target statistic is fitted.
+    """
+    model.eval()
+    probs_all, labels_all = [], []
+    with torch.no_grad():
+        for data in loader:
+            inputs, labels = data[0], data[1]
+            if args.data_env != 'local':
+                inputs = inputs.cuda()
+            if args.backbone == 'ADFCNN' or 'Conformer' in args.backbone or 'CTNet' in args.backbone:
+                inputs = inputs.unsqueeze(3).permute(0, 3, 1, 2)
+            _, outputs = model(inputs)
+            probs_all.append(torch.softmax(outputs.float(), dim=1).cpu().numpy())
+            labels_all.append(labels.cpu().numpy())
+    return np.concatenate(probs_all, axis=0), np.concatenate(labels_all, axis=0)
+
+
+def adv_perturb_train(model, x, y, criterion, eps_rel, n_iter):
+    """PGD L_inf adversarial example for SOURCE-side adversarial training (Madry et al.).
+
+    Strict zero-shot defense: only source batches are perturbed; the target is never
+    touched. eps = eps_rel * batch signal std; model params are frozen while crafting.
+    """
+    eps = eps_rel * float(x.detach().std())
+    if eps == 0.0:
+        return x
+    alpha = 2.0 * eps / n_iter
+    was_training = model.training
+    model.eval()  # craft without dropout/BN noise, then restore
+    x_orig = x.detach()
+    x_adv = (x_orig + torch.empty_like(x_orig).uniform_(-eps, eps)).detach()
+    for _ in range(n_iter):
+        x_adv.requires_grad_(True)
+        _, out = model(x_adv)
+        loss = criterion(out, y)
+        grad = torch.autograd.grad(loss, x_adv)[0]
+        x_adv = (x_adv.detach() + alpha * grad.sign())
+        x_adv = (x_orig + torch.clamp(x_adv - x_orig, min=-eps, max=eps)).detach()
+    if was_training:
+        model.train()
+    return x_adv
+
+
+def build_subject_manifold(X_src, y_src, n_src, rank, source_kind):
+    """Between-subject variation basis U for manifold-constrained AT (candidate A).
+
+    STRICT ZERO-SHOT: built ONLY from source subjects. X_src is the concatenation
+    of equal per-subject blocks (traintest_split_cross_subject uses np.split), so
+    source-subject identity is recovered by equal-split. We take per-(subject,class)
+    raw-input means and form SAME-CLASS between-subject mean differences (subtracting
+    within the same class cancels class signal, leaving subject-variation). The top-r
+    right singular vectors of these differences span the perturbation manifold.
+
+    source_kind='random' returns an orthonormal RANDOM subspace of the same rank --
+    the key control proving any robustness gain is due to the *between-subject*
+    directions, not merely a low-rank constraint.
+
+    Returns (U  [D, rank] float32 tensor, per_sample_l2  float).
+    """
+    N = X_src.shape[0]
+    D = X_src.shape[1] * X_src.shape[2]
+    Xf = X_src.reshape(N, D)
+    per_sample_l2 = float(np.sqrt((Xf ** 2).sum(axis=1).mean()))
+    if source_kind == 'random':
+        rng = np.random.RandomState(0)
+        U, _ = np.linalg.qr(rng.randn(D, rank))          # orthonormal random-subspace control
+        U = U[:, :rank]
+    else:
+        assert N % n_src == 0, 'source block split failed: {} trials not divisible by {} source subjects'.format(N, n_src)
+        blocks = np.split(Xf, n_src)
+        ylab = np.split(y_src.reshape(-1), n_src)
+        classes = np.unique(y_src.reshape(-1))
+        means = {}                                        # (subject, class) -> mean raw-input vector
+        for s in range(n_src):
+            for c in classes:
+                sel = blocks[s][ylab[s] == c]
+                if len(sel):
+                    means[(s, c)] = sel.mean(0)
+        diffs = []
+        for c in classes:
+            subs = [s for s in range(n_src) if (s, c) in means]
+            for i in range(len(subs)):
+                for j in range(i + 1, len(subs)):
+                    diffs.append(means[(subs[i], c)] - means[(subs[j], c)])
+        Dmat = np.stack(diffs, 0)                         # (n_diff, D)
+        _, _, Vt = np.linalg.svd(Dmat, full_matrices=False)
+        U = Vt[:rank].T                                   # (D, rank), orthonormal principal directions
+    return torch.from_numpy(np.ascontiguousarray(U.astype(np.float32))), per_sample_l2
+
+
+def manifold_perturb_train(model, x, y, criterion, U, rho, n_iter):
+    """AT perturbation CONSTRAINED to the between-subject manifold (replaces L_inf ball).
+
+    PGD ascends in the r-dim coefficient space delta with ||delta||_2 <= rho; the
+    input perturbation is U @ delta, an L2-bounded move along the manifold (U is
+    orthonormal so ||U delta||_2 == ||delta||_2). Strict zero-shot: U and rho are
+    source-only; the target is never perturbed.
+    """
+    if rho == 0.0:
+        return x
+    shape = x.shape
+    r = U.shape[1]
+    alpha = 2.0 * rho / n_iter
+    was_training = model.training
+    model.eval()
+    x_orig = x.detach()
+    Ut = U.t()                                            # (r, D)
+    delta = torch.randn(shape[0], r, device=x.device)
+    delta = delta / delta.norm(dim=1, keepdim=True).clamp_min(1e-8) * rho * torch.rand(shape[0], 1, device=x.device)
+    delta = delta.detach()
+    for _ in range(n_iter):
+        delta.requires_grad_(True)
+        _, out = model(x_orig + (delta @ Ut).view(shape))
+        loss = criterion(out, y)
+        grad = torch.autograd.grad(loss, delta)[0]
+        delta = delta.detach() + alpha * grad.sign()
+        factor = (rho / delta.norm(dim=1, keepdim=True).clamp_min(1e-8)).clamp(max=1.0)
+        delta = (delta * factor).detach()                 # project onto L2 ball radius rho
+    if was_training:
+        model.train()
+    return (x_orig + (delta @ Ut).view(shape)).detach()
+
+
 def data_loader_zeroshot(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
     dset_loaders = {}
     train_bs = args.batch_size
@@ -201,6 +337,14 @@ def train_target(args):
     max_iter = args.max_epoch * len(dset_loaders["source"])
     interval_iter = max_iter // args.max_epoch
     args.max_iter = max_iter
+    if getattr(args, 'manifold_at', False):
+        # Source-only manifold basis (strict zero-shot: target never touched).
+        U, per_sample_l2 = build_subject_manifold(X_src, y_src, args.N - 1,
+                                                  args.manifold_rank, args.manifold_source)
+        args.manifold_U = U.to(args.device)
+        args.manifold_rho = args.manifold_rho_rel * per_sample_l2
+        args.log.record('[manifold-AT] source={} rank={} rho={:.4f} (rho_rel={} x per-sample-L2={:.4f})'.format(
+            args.manifold_source, args.manifold_rank, args.manifold_rho, args.manifold_rho_rel, per_sample_l2))
     iter_num = 0
     base_network.train()
     while iter_num < max_iter:
@@ -215,6 +359,12 @@ def train_target(args):
         if 'ADFCNN' in args.backbone or 'Conformer' in args.backbone or args.backbone == 'DBConformer':
             inputs_source = inputs_source.unsqueeze_(3)
             inputs_source = inputs_source.permute(0, 3, 1, 2)
+        if getattr(args, 'adv_train', False):
+            inputs_source = adv_perturb_train(base_network, inputs_source, labels_source,
+                                              criterion, args.adv_eps, args.adv_iter)
+        elif getattr(args, 'manifold_at', False):
+            inputs_source = manifold_perturb_train(base_network, inputs_source, labels_source,
+                                                   criterion, args.manifold_U, args.manifold_rho, args.adv_iter)
         features_source, outputs_source = base_network(inputs_source)
         classifier_loss = criterion(outputs_source, labels_source)
         optimizer_f.zero_grad()
@@ -235,15 +385,21 @@ def train_target(args):
     base_network.eval()
     acc_t_te, _ = cal_acc_comb(dset_loaders["Target"], base_network, args=args)  # strict zero-shot, final epoch only
     print('Test Acc = {:.2f}%'.format(acc_t_te))
+    if getattr(args, 'dump_outputs', False):
+        probs, labels = collect_target_outputs(dset_loaders["Target"], base_network, args)
+        dump_dir = os.path.join(args.dump_dir, str(args.data_name))
+        os.makedirs(dump_dir, exist_ok=True)
+        dump_path = os.path.join(dump_dir, '{}_S{}_seed{}.npz'.format(args.backbone, args.idt, args.SEED))
+        np.savez_compressed(dump_path, probs=probs, labels=labels, subject=args.idt,
+                            seed=args.SEED, backbone=args.backbone, dataset=args.data_name, acc=acc_t_te)
+        print('[dump] per-trial target outputs -> {} probs={}'.format(dump_path, probs.shape))
     print('saving model...')
-    if not os.path.exists('./runs/' + str(args.data_name) + '/'):
-        os.makedirs('./runs/' + str(args.data_name) + '/')
-    if args.align:
-        torch.save(base_network.state_dict(),
-                   './runs/' + str(args.data_name) + '/' + str(args.backbone) + '_S' + str(args.idt) + '_seed' + str(args.SEED) + '.ckpt')
-    else:
-        torch.save(base_network.state_dict(),
-                   './runs/' + str(args.data_name) + '/' + str(args.backbone) + '_S' + str(args.idt) + '_seed' + str(args.SEED) + '_noEA' + '.ckpt')
+    runs_root = getattr(args, 'runs_dir', 'runs')
+    run_dir = os.path.join(runs_root, str(args.data_name))
+    os.makedirs(run_dir, exist_ok=True)
+    ckpt_tag = '' if args.align else '_noEA'
+    torch.save(base_network.state_dict(),
+               os.path.join(run_dir, '{}_S{}_seed{}{}.ckpt'.format(args.backbone, args.idt, args.SEED, ckpt_tag)))
     gc.collect()
     if args.data_env != 'local':
         torch.cuda.empty_cache()
@@ -264,9 +420,28 @@ if __name__ == '__main__':
     parser.add_argument('--data-root', default=DATA_ROOT)
     parser.add_argument('--log-dir', default='./logs/')
     parser.add_argument('--no-prepare-data', action='store_true')
+    parser.add_argument('--dump-outputs', action='store_true',
+                        help='Dump per-trial target softmax probs + labels for selective-prediction (H2) analysis.')
+    parser.add_argument('--dump-dir', default='results/h2_zeroshot_dumps')
+    parser.add_argument('--runs-dir', default='runs', help='Where to save checkpoints (use a separate dir for adv-train).')
+    parser.add_argument('--adv-train', action='store_true',
+                        help='PGD source-side adversarial training (defense; strict zero-shot, target untouched).')
+    parser.add_argument('--adv-eps', type=float, default=0.02, help='AT L_inf budget relative to batch signal std.')
+    parser.add_argument('--adv-iter', type=int, default=7, help='PGD iterations for adversarial training.')
+    parser.add_argument('--manifold-at', action='store_true',
+                        help='Manifold-constrained AT: perturb along between-subject variation manifold (strict zero-shot, source-only).')
+    parser.add_argument('--manifold-rank', type=int, default=8, help='Manifold dimension r.')
+    parser.add_argument('--manifold-rho-rel', type=float, default=0.05,
+                        help='Manifold L2 budget as fraction of per-sample signal L2 norm.')
+    parser.add_argument('--manifold-source', default='between_subject', choices=['between_subject', 'random'],
+                        help='between_subject = candidate A; random = orthonormal random-subspace CONTROL.')
     cli_args = parser.parse_args()
     if cli_args.gpu_id is None and cli_args.legacy_gpu_id is not None:
         cli_args.gpu_id = cli_args.legacy_gpu_id
+    # Must set before ANY torch CUDA call (e.g. torch.cuda.is_available in build_args),
+    # otherwise CUDA inits on physical GPU0 and CUDA_VISIBLE_DEVICES is ignored.
+    if cli_args.gpu_id is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(cli_args.gpu_id)
 
     cpu_num = 8
     torch.set_num_threads(cpu_num)
