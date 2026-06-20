@@ -134,6 +134,8 @@ def build_args(data_name, backbone, cli_args):
     args.swad_ns = getattr(cli_args, 'swad_ns', 3)
     args.swad_ne = getattr(cli_args, 'swad_ne', 6)
     args.swad_r = getattr(cli_args, 'swad_r', 1.3)
+    args.dg_domain_balanced = getattr(cli_args, 'dg_domain_balanced', False)
+    args.dg_k_per_domain = getattr(cli_args, 'dg_k_per_domain', 0)
     return args
 
 
@@ -329,6 +331,80 @@ def data_loader_zeroshot(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
     return dset_loaders
 
 
+def build_source_domains(X_src, n_src):
+    """Per-trial SOURCE-subject domain id for multi-domain DG losses (DANN/IRM/VREx).
+
+    Strict zero-shot: derived purely from the source array's block structure. X_src is the
+    concatenation of equal per-subject blocks (traintest_split_cross_subject = np.split over
+    subjects then pop the target subject), so domain id == block index. The TARGET subject is
+    already removed upstream and is never referenced here. Backbone-agnostic (pure numpy).
+    """
+    N = X_src.shape[0]
+    assert N % n_src == 0, \
+        'source block split failed: {} trials not divisible by {} source subjects'.format(N, n_src)
+    per_block = N // n_src
+    return np.repeat(np.arange(n_src, dtype=np.int64), per_block)
+
+
+class DomainBalancedSource:
+    """Infinite domain-balanced SOURCE batch stream for multi-domain DG (DANN/IRM/VREx).
+
+    Holds one shuffled index stream per source domain; each __next__ draws k trials from
+    EVERY source domain and concatenates them, yielding (x, y, d) with d the per-sample
+    domain id -- so per-domain loss/gradient partitions are clean even when a uniform random
+    minibatch would give 1-2 samples per domain. Strict zero-shot: built only from source
+    tensors; the target is never referenced. Backbone-agnostic: input reshaping mirrors
+    data_loader_zeroshot (EEGNet/deep/shallow get the channel-dim unsqueeze at load time;
+    conformer-like backbones are reshaped later in the train loop, exactly as the single-pool
+    path). Shuffling is seeded by args.SEED for determinism.
+    """
+    def __init__(self, X_src, y_src, d_src, args, k_per_domain=0):
+        d_src = np.asarray(d_src).reshape(-1)
+        domains = np.unique(d_src)
+        self.n_dom = int(len(domains))
+        self.k = int(k_per_domain) if k_per_domain and int(k_per_domain) > 0 \
+            else max(1, int(round(args.batch_size / self.n_dom)))
+        self.eff_bs = self.k * self.n_dom
+        self.rng = np.random.RandomState(args.SEED)
+        need_unsqueeze = ('EEGNet' in args.backbone or 'deep' in args.backbone or 'shallow' in args.backbone)
+        Xs = torch.from_numpy(X_src).to(torch.float32)
+        if need_unsqueeze:
+            Xs = Xs.unsqueeze(3).permute(0, 3, 1, 2)
+        Ys = torch.from_numpy(y_src.reshape(-1)).to(torch.long)
+        Ds = torch.from_numpy(d_src).to(torch.long)
+        if args.data_env != 'local':
+            Xs, Ys, Ds = Xs.to(args.device), Ys.to(args.device), Ds.to(args.device)
+        self.Xs, self.Ys, self.Ds = Xs, Ys, Ds
+        self.idx_by_dom = [np.where(d_src == d)[0] for d in domains]
+        self.cursors = [self._fresh(i) for i in range(self.n_dom)]
+        self.pos = [0] * self.n_dom
+
+    def _fresh(self, i):
+        order = self.idx_by_dom[i].copy()
+        self.rng.shuffle(order)
+        return order
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        batch_idx = []
+        for i in range(self.n_dom):
+            need, picks = self.k, []
+            while need > 0:
+                cur, p = self.cursors[i], self.pos[i]
+                take = cur[p:p + need]
+                picks.append(take)
+                self.pos[i] = p + len(take)
+                need -= len(take)
+                if self.pos[i] >= len(cur):
+                    self.cursors[i] = self._fresh(i)
+                    self.pos[i] = 0
+            batch_idx.append(np.concatenate(picks))
+        sel = torch.from_numpy(np.concatenate(batch_idx)).long().to(self.Xs.device)
+        return self.Xs[sel], self.Ys[sel], self.Ds[sel]
+
+
 def _conformer_like(args):
     # Backbones whose forward expects an explicit channel-dim via unsqueeze(3).permute,
     # mirroring cal_acc_comb's branch (note 'Conformer' in 'DBConformer' is True).
@@ -512,17 +588,29 @@ def train_target(args):
         # No source basis needed: the full C^2 channel-mix group is the perturbation set.
         args.log.record('[chanmix-AT] rho={} (Frobenius budget on per-sample channel-mix E in R^{}x{})'.format(
             args.chanmix_rho, args.chn, args.chn))
+    dg_balanced = getattr(args, 'dg_domain_balanced', False)
+    dom_source = None
+    if dg_balanced:
+        # Shared DG infra: domain-balanced SOURCE minibatches (strict zero-shot, target
+        # untouched). DANN/IRM/VREx consume domains_source; on its own this is plain ERM.
+        d_src = build_source_domains(X_src, args.N - 1)
+        dom_source = DomainBalancedSource(X_src, y_src, d_src, args, getattr(args, 'dg_k_per_domain', 0))
+        args.log.record('[DG] domain-balanced source (strict zero-shot, target untouched): '
+                        'n_dom={} k={} eff_bs={}'.format(dom_source.n_dom, dom_source.k, dom_source.eff_bs))
     iter_num = 0
     swad_losses, swad_states = [], []
     base_network.train()
     while iter_num < max_iter:
-        try:
-            inputs_source, labels_source = next(iter_source)
-        except:
-            iter_source = iter(dset_loaders["source"])
-            inputs_source, labels_source = next(iter_source)
-        if inputs_source.size(0) == 1:
-            continue
+        if dg_balanced:
+            inputs_source, labels_source, domains_source = next(dom_source)
+        else:
+            try:
+                inputs_source, labels_source = next(iter_source)
+            except:
+                iter_source = iter(dset_loaders["source"])
+                inputs_source, labels_source = next(iter_source)
+            if inputs_source.size(0) == 1:
+                continue
         iter_num += 1
         if 'ADFCNN' in args.backbone or 'Conformer' in args.backbone or args.backbone == 'DBConformer':
             inputs_source = inputs_source.unsqueeze_(3)
@@ -633,10 +721,22 @@ if __name__ == '__main__':
     parser.add_argument('--swad-ns', type=int, default=3, help='SWAD optimum patience N_s (in epochs).')
     parser.add_argument('--swad-ne', type=int, default=6, help='SWAD overfit patience N_e (in epochs).')
     parser.add_argument('--swad-r', type=float, default=1.3, help='SWAD tolerance ratio r.')
+    parser.add_argument('--dg-domain-balanced', action='store_true',
+                        help='Shared DG infra: domain-balanced SOURCE minibatches (one stream per '
+                             'source subject; k trials/domain/batch, balanced per-domain partitions). '
+                             'Strict zero-shot: target untouched. Backbone-agnostic. Plain CE on its '
+                             'own; DANN/IRM/VREx add their penalty on top.')
+    parser.add_argument('--dg-k-per-domain', type=int, default=0,
+                        help='Trials drawn per source domain per batch (0 = auto: round(batch_size / n_domains)).')
     parser.add_argument('--summary-csv', default='results/loso_zeroshot_summary.csv',
                         help='Output CSV for the per-(dataset,backbone) summary (use a separate path '
                              'for SWAD/DG runs so the ERM baseline is not overwritten).')
     cli_args = parser.parse_args()
+    _exclusive = [cli_args.adv_train, cli_args.manifold_at, cli_args.chanmix_at,
+                  cli_args.swad, cli_args.dg_domain_balanced]
+    if sum(bool(x) for x in _exclusive) > 1:
+        parser.error('--adv-train / --manifold-at / --chanmix-at / --swad / --dg-domain-balanced '
+                     'are mutually exclusive (each owns a distinct train-loop path).')
     if cli_args.gpu_id is None and cli_args.legacy_gpu_id is not None:
         cli_args.gpu_id = cli_args.legacy_gpu_id
     # Must set before ANY torch CUDA call (e.g. torch.cuda.is_available in build_args),
