@@ -25,6 +25,9 @@ from utils.network import backbone_net, backbone_net_deep, backbone_net_shallow,
 from utils.LogRecord import LogRecord
 from utils.dataloader import read_mi_combine_tar
 from utils.utils import fix_random_seed, cal_acc_comb
+from models.dg_methods import (install_mixstyle_hooks, grad_reverse, DomainDiscriminator,
+                               dann_lambda, irm_penalty, vrex_penalty, penalty_weight,
+                               volpi_perturb)
 import gc
 import warnings
 warnings.filterwarnings('ignore')
@@ -136,6 +139,22 @@ def build_args(data_name, backbone, cli_args):
     args.swad_r = getattr(cli_args, 'swad_r', 1.3)
     args.dg_domain_balanced = getattr(cli_args, 'dg_domain_balanced', False)
     args.dg_k_per_domain = getattr(cli_args, 'dg_k_per_domain', 0)
+    args.mixstyle = getattr(cli_args, 'mixstyle', False)
+    args.mixstyle_p = getattr(cli_args, 'mixstyle_p', 0.5)
+    args.mixstyle_alpha = getattr(cli_args, 'mixstyle_alpha', 0.1)
+    args.mixstyle_layers = getattr(cli_args, 'mixstyle_layers', 2)
+    args.dann = getattr(cli_args, 'dann', False)
+    args.dann_lambda = getattr(cli_args, 'dann_lambda', 1.0)
+    args.irm = getattr(cli_args, 'irm', False)
+    args.irm_lambda = getattr(cli_args, 'irm_lambda', 100.0)
+    args.irm_anneal_iters = getattr(cli_args, 'irm_anneal_iters', 500)
+    args.vrex = getattr(cli_args, 'vrex', False)
+    args.vrex_beta = getattr(cli_args, 'vrex_beta', 10.0)
+    args.vrex_anneal_iters = getattr(cli_args, 'vrex_anneal_iters', 500)
+    args.volpi = getattr(cli_args, 'volpi', False)
+    args.volpi_gamma = getattr(cli_args, 'volpi_gamma', 1.0)
+    args.volpi_iter = getattr(cli_args, 'volpi_iter', 15)
+    args.volpi_eta = getattr(cli_args, 'volpi_eta', 1.0)
     return args
 
 
@@ -568,11 +587,18 @@ def train_target(args):
         base_network = nn.Sequential(netF, netC)
         optimizer_f = optim.Adam(netF.parameters(), lr=args.lr)
         optimizer_c = optim.Adam(netC.parameters(), lr=args.lr)
+    if getattr(args, 'mixstyle', False):
+        # Backbone-agnostic: hook MixStyle onto the first conv layers; network untouched.
+        install_mixstyle_hooks(base_network, args.mixstyle_p, args.mixstyle_alpha, args.mixstyle_layers)
+        args.log.record('[MixStyle] p={} alpha={} on first {} conv layers (random shuffle, '
+                        'forward-hook; backbone-agnostic, no network edit)'.format(
+                            args.mixstyle_p, args.mixstyle_alpha, args.mixstyle_layers))
     if args.class_num == 2:
         class_weight = torch.tensor([1., args.weight], dtype=torch.float32, device=args.device)  # class imbalance
         criterion = nn.CrossEntropyLoss(weight=class_weight)
     else:
         criterion = nn.CrossEntropyLoss()
+    criterion_dom = nn.CrossEntropyLoss()  # DANN domain loss (domains are balanced -> no reweight)
     max_iter = args.max_epoch * len(dset_loaders["source"])
     interval_iter = max_iter // args.max_epoch
     args.max_iter = max_iter
@@ -588,8 +614,11 @@ def train_target(args):
         # No source basis needed: the full C^2 channel-mix group is the perturbation set.
         args.log.record('[chanmix-AT] rho={} (Frobenius budget on per-sample channel-mix E in R^{}x{})'.format(
             args.chanmix_rho, args.chn, args.chn))
-    dg_balanced = getattr(args, 'dg_domain_balanced', False)
+    # DANN/IRM/VREx need clean per-domain partitions -> they imply the balanced loader.
+    dg_balanced = (getattr(args, 'dg_domain_balanced', False) or getattr(args, 'dann', False)
+                   or getattr(args, 'irm', False) or getattr(args, 'vrex', False))
     dom_source = None
+    domain_head, optimizer_d = None, None  # DANN: built lazily once feature dim is known
     if dg_balanced:
         # Shared DG infra: domain-balanced SOURCE minibatches (strict zero-shot, target
         # untouched). DANN/IRM/VREx consume domains_source; on its own this is plain ERM.
@@ -624,13 +653,50 @@ def train_target(args):
         elif getattr(args, 'chanmix_at', False):
             inputs_source = chanmix_perturb_train(base_network, inputs_source, labels_source,
                                                   criterion, args.chanmix_rho, args.adv_iter)
+        elif getattr(args, 'volpi', False):
+            # Train on x_orig U x_adv (adversarial data augmentation, semantic-bounded).
+            x_adv = volpi_perturb(base_network, inputs_source, labels_source, criterion,
+                                  args.volpi_gamma, args.volpi_iter, args.volpi_eta)
+            inputs_source = torch.cat([inputs_source, x_adv], dim=0)
+            labels_source = torch.cat([labels_source, labels_source], dim=0)
         features_source, outputs_source = base_network(inputs_source)
-        classifier_loss = criterion(outputs_source, labels_source)
+        # ---- DG loss assembly (default = plain CE; one DG branch at most) ----
+        if getattr(args, 'dann', False):
+            if domain_head is None:
+                domain_head = DomainDiscriminator(features_source.shape[1], dom_source.n_dom).to(args.device)
+                optimizer_d = optim.Adam(domain_head.parameters(), lr=args.lr)
+                args.log.record('[DANN] domain head {}->64->{} (source-subject adversary); '
+                                'lambda_max={} ramp'.format(features_source.shape[1], dom_source.n_dom, args.dann_lambda))
+            lambd = dann_lambda(iter_num, max_iter, args.dann_lambda)
+            dom_logits = domain_head(grad_reverse(features_source, lambd))
+            classifier_loss = criterion(outputs_source, labels_source) + criterion_dom(dom_logits, domains_source)
+        elif getattr(args, 'irm', False) or getattr(args, 'vrex', False):
+            ce_list, pen_list = [], []
+            for d in torch.unique(domains_source):
+                m = domains_source == d
+                ce_list.append(criterion(outputs_source[m], labels_source[m]))
+                if getattr(args, 'irm', False):
+                    pen_list.append(irm_penalty(outputs_source[m], labels_source[m], criterion))
+            mean_ce = torch.stack(ce_list).mean()
+            if getattr(args, 'irm', False):
+                w = penalty_weight(iter_num, args.irm_anneal_iters, args.irm_lambda)
+                classifier_loss = mean_ce + w * torch.stack(pen_list).mean()
+                if w > 1.0:
+                    classifier_loss = classifier_loss / w   # IRMv1 rescaling for magnitude stability
+            else:
+                beta = penalty_weight(iter_num, args.vrex_anneal_iters, args.vrex_beta)
+                classifier_loss = mean_ce + beta * vrex_penalty(ce_list)
+        else:
+            classifier_loss = criterion(outputs_source, labels_source)
         optimizer_f.zero_grad()
+        if optimizer_d is not None:
+            optimizer_d.zero_grad()
         if args.backbone != 'FBCNet' and args.backbone != 'Conformer' and args.backbone != 'DBConformer':
             optimizer_c.zero_grad()
         classifier_loss.backward()
         optimizer_f.step()
+        if optimizer_d is not None:
+            optimizer_d.step()
         if args.backbone != 'FBCNet' and args.backbone != 'Conformer' and args.backbone != 'DBConformer':
             optimizer_c.step()
         if iter_num % interval_iter == 0 or iter_num == max_iter:
@@ -671,6 +737,10 @@ def train_target(args):
     ckpt_tag = '' if args.align else '_noEA'
     if getattr(args, 'swad', False):
         ckpt_tag += '_swad'
+    for _flag, _tag in [('mixstyle', '_mixstyle'), ('dann', '_dann'), ('irm', '_irm'),
+                        ('vrex', '_vrex'), ('volpi', '_volpi')]:
+        if getattr(args, _flag, False):
+            ckpt_tag += _tag
     torch.save(base_network.state_dict(),
                os.path.join(run_dir, '{}_S{}_seed{}{}.ckpt'.format(args.backbone, args.idt, args.SEED, ckpt_tag)))
     gc.collect()
@@ -728,15 +798,45 @@ if __name__ == '__main__':
                              'own; DANN/IRM/VREx add their penalty on top.')
     parser.add_argument('--dg-k-per-domain', type=int, default=0,
                         help='Trials drawn per source domain per batch (0 = auto: round(batch_size / n_domains)).')
+    # ---- Tier1 training-time DG baselines (backbone-agnostic; models/dg_methods.py) ----
+    parser.add_argument('--mixstyle', action='store_true',
+                        help='MixStyle (Zhou 2021): mix conv feature statistics across the batch '
+                             '(random shuffle; forward-hooks, no network edit). Single-pool loader.')
+    parser.add_argument('--mixstyle-p', type=float, default=0.5, help='MixStyle apply probability.')
+    parser.add_argument('--mixstyle-alpha', type=float, default=0.1, help='MixStyle Beta(alpha, alpha).')
+    parser.add_argument('--mixstyle-layers', type=int, default=2,
+                        help='Apply MixStyle after the first N conv layers of the backbone.')
+    parser.add_argument('--dann', action='store_true',
+                        help='DANN (Ganin 2015): source-subject adversary via GRL (implies domain-balanced '
+                             'loader). Strict zero-shot: no unlabeled target.')
+    parser.add_argument('--dann-lambda', type=float, default=1.0, help='DANN GRL weight ceiling (ramped).')
+    parser.add_argument('--irm', action='store_true',
+                        help='IRMv1 (Arjovsky 2019): invariant-predictor gradient penalty (implies '
+                             'domain-balanced loader).')
+    parser.add_argument('--irm-lambda', type=float, default=100.0, help='IRM penalty weight after anneal.')
+    parser.add_argument('--irm-anneal-iters', type=int, default=500, help='IRM warm-up iters (penalty=1 before).')
+    parser.add_argument('--vrex', action='store_true',
+                        help='VREx (Krueger 2021): penalise variance of per-domain risks (implies '
+                             'domain-balanced loader).')
+    parser.add_argument('--vrex-beta', type=float, default=10.0, help='VREx risk-variance weight after anneal.')
+    parser.add_argument('--vrex-anneal-iters', type=int, default=500, help='VREx warm-up iters (penalty=1 before).')
+    parser.add_argument('--volpi', action='store_true',
+                        help='Volpi/ADA (Volpi 2018): train on x_orig U semantic-bounded adversarial x_adv. '
+                             'Single-pool loader; strict zero-shot, target untouched.')
+    parser.add_argument('--volpi-gamma', type=float, default=1.0, help='Volpi semantic (feature) constraint weight.')
+    parser.add_argument('--volpi-iter', type=int, default=15, help='Volpi inner gradient-ascent steps.')
+    parser.add_argument('--volpi-eta', type=float, default=1.0, help='Volpi inner step size.')
     parser.add_argument('--summary-csv', default='results/loso_zeroshot_summary.csv',
                         help='Output CSV for the per-(dataset,backbone) summary (use a separate path '
                              'for SWAD/DG runs so the ERM baseline is not overwritten).')
     cli_args = parser.parse_args()
     _exclusive = [cli_args.adv_train, cli_args.manifold_at, cli_args.chanmix_at,
-                  cli_args.swad, cli_args.dg_domain_balanced]
+                  cli_args.swad, cli_args.dg_domain_balanced, cli_args.mixstyle,
+                  cli_args.dann, cli_args.irm, cli_args.vrex, cli_args.volpi]
     if sum(bool(x) for x in _exclusive) > 1:
-        parser.error('--adv-train / --manifold-at / --chanmix-at / --swad / --dg-domain-balanced '
-                     'are mutually exclusive (each owns a distinct train-loop path).')
+        parser.error('--adv-train / --manifold-at / --chanmix-at / --swad / --dg-domain-balanced / '
+                     '--mixstyle / --dann / --irm / --vrex / --volpi are mutually exclusive '
+                     '(each owns a distinct train-loop path).')
     if cli_args.gpu_id is None and cli_args.legacy_gpu_id is not None:
         cli_args.gpu_id = cli_args.legacy_gpu_id
     # Must set before ANY torch CUDA call (e.g. torch.cuda.is_available in build_args),
