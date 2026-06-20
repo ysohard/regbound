@@ -27,7 +27,7 @@ from utils.dataloader import read_mi_combine_tar
 from utils.utils import fix_random_seed, cal_acc_comb
 from models.dg_methods import (install_mixstyle_hooks, grad_reverse, DomainDiscriminator,
                                dann_lambda, irm_penalty, vrex_penalty, penalty_weight,
-                               volpi_perturb)
+                               volpi_perturb, install_style_hooks, advstyle_craft)
 import gc
 import warnings
 warnings.filterwarnings('ignore')
@@ -155,6 +155,12 @@ def build_args(data_name, backbone, cli_args):
     args.volpi_gamma = getattr(cli_args, 'volpi_gamma', 1.0)
     args.volpi_iter = getattr(cli_args, 'volpi_iter', 15)
     args.volpi_eta = getattr(cli_args, 'volpi_eta', 1.0)
+    args.advstyle = getattr(cli_args, 'advstyle', False)
+    args.advstyle_eps = getattr(cli_args, 'advstyle_eps', 1.0)
+    args.advstyle_iter = getattr(cli_args, 'advstyle_iter', 5)
+    args.advstyle_fgsm = getattr(cli_args, 'advstyle_fgsm', False)
+    args.advstyle_p = getattr(cli_args, 'advstyle_p', 0.5)
+    args.advstyle_layers = getattr(cli_args, 'advstyle_layers', 1)
     return args
 
 
@@ -593,6 +599,15 @@ def train_target(args):
         args.log.record('[MixStyle] p={} alpha={} on first {} conv layers (random shuffle, '
                         'forward-hook; backbone-agnostic, no network edit)'.format(
                             args.mixstyle_p, args.mixstyle_alpha, args.mixstyle_layers))
+    style_hooks = []
+    if getattr(args, 'advstyle', False):
+        # Our new method: adversarial feature-statistic style augmentation (MaxStyle-like).
+        style_hooks, _ = install_style_hooks(base_network, args.advstyle_layers, args.advstyle_eps)
+        args.log.record('[AdvStyle] feature-statistic style {} on first {} conv layer(s): '
+                        'eps={} iter={} p={} (source-only worst-case subject style; backbone-'
+                        'agnostic hooks; strict zero-shot, target untouched)'.format(
+                            'FGSM' if args.advstyle_fgsm else 'PGD', args.advstyle_layers,
+                            args.advstyle_eps, 1 if args.advstyle_fgsm else args.advstyle_iter, args.advstyle_p))
     if args.class_num == 2:
         class_weight = torch.tensor([1., args.weight], dtype=torch.float32, device=args.device)  # class imbalance
         criterion = nn.CrossEntropyLoss(weight=class_weight)
@@ -659,6 +674,13 @@ def train_target(args):
                                   args.volpi_gamma, args.volpi_iter, args.volpi_eta)
             inputs_source = torch.cat([inputs_source, x_adv], dim=0)
             labels_source = torch.cat([labels_source, labels_source], dim=0)
+        elif getattr(args, 'advstyle', False):
+            # Craft worst-case per-instance feature STYLE (mu,sig) on SOURCE via PGD/FGSM;
+            # the shared forward below then trains on it (hooks apply the crafted shift).
+            # Prob-gated: clean ERM batch otherwise. Target never touched.
+            if torch.rand(1, device=inputs_source.device).item() < args.advstyle_p:
+                advstyle_craft(base_network, inputs_source, labels_source, criterion, style_hooks,
+                               args.advstyle_eps, 1 if args.advstyle_fgsm else args.advstyle_iter)
         features_source, outputs_source = base_network(inputs_source)
         # ---- DG loss assembly (default = plain CE; one DG branch at most) ----
         if getattr(args, 'dann', False):
@@ -699,6 +721,9 @@ def train_target(args):
             optimizer_d.step()
         if args.backbone != 'FBCNet' and args.backbone != 'Conformer' and args.backbone != 'DBConformer':
             optimizer_c.step()
+        if getattr(args, 'advstyle', False):
+            for _h in style_hooks:
+                _h.mode = 'off'   # reset so eval / next-batch clean forwards stay identity
         if iter_num % interval_iter == 0 or iter_num == max_iter:
             # Fair zero-shot model selection: do NOT score the target during
             # training (no test-set peeking, no implicit best-epoch selection).
@@ -738,7 +763,7 @@ def train_target(args):
     if getattr(args, 'swad', False):
         ckpt_tag += '_swad'
     for _flag, _tag in [('mixstyle', '_mixstyle'), ('dann', '_dann'), ('irm', '_irm'),
-                        ('vrex', '_vrex'), ('volpi', '_volpi')]:
+                        ('vrex', '_vrex'), ('volpi', '_volpi'), ('advstyle', '_advstyle')]:
         if getattr(args, _flag, False):
             ckpt_tag += _tag
     torch.save(base_network.state_dict(),
@@ -826,17 +851,29 @@ if __name__ == '__main__':
     parser.add_argument('--volpi-gamma', type=float, default=1.0, help='Volpi semantic (feature) constraint weight.')
     parser.add_argument('--volpi-iter', type=int, default=15, help='Volpi inner gradient-ascent steps.')
     parser.add_argument('--volpi-eta', type=float, default=1.0, help='Volpi inner step size.')
+    # ---- AdvStyle: our new method -- adversarial feature-statistic style augmentation ----
+    parser.add_argument('--advstyle', action='store_true',
+                        help='AdvStyle (ours): PGD/FGSM worst-case per-instance feature STYLE (mu,sig) '
+                             'augmentation on source (MixStyle->MaxStyle for EEG subject style). '
+                             'Strict zero-shot: source-only craft, clean forward at inference.')
+    parser.add_argument('--advstyle-eps', type=float, default=1.0,
+                        help='Style budget as a fraction of the per-batch style spread (ratio space).')
+    parser.add_argument('--advstyle-iter', type=int, default=5, help='AdvStyle PGD inner steps.')
+    parser.add_argument('--advstyle-fgsm', action='store_true', help='Use single-step FGSM instead of PGD.')
+    parser.add_argument('--advstyle-p', type=float, default=0.5, help='Per-batch probability of applying the style attack.')
+    parser.add_argument('--advstyle-layers', type=int, default=1,
+                        help='Apply the style attack after the first N conv layers of the backbone.')
     parser.add_argument('--summary-csv', default='results/loso_zeroshot_summary.csv',
                         help='Output CSV for the per-(dataset,backbone) summary (use a separate path '
                              'for SWAD/DG runs so the ERM baseline is not overwritten).')
     cli_args = parser.parse_args()
     _exclusive = [cli_args.adv_train, cli_args.manifold_at, cli_args.chanmix_at,
                   cli_args.swad, cli_args.dg_domain_balanced, cli_args.mixstyle,
-                  cli_args.dann, cli_args.irm, cli_args.vrex, cli_args.volpi]
+                  cli_args.dann, cli_args.irm, cli_args.vrex, cli_args.volpi, cli_args.advstyle]
     if sum(bool(x) for x in _exclusive) > 1:
         parser.error('--adv-train / --manifold-at / --chanmix-at / --swad / --dg-domain-balanced / '
-                     '--mixstyle / --dann / --irm / --vrex / --volpi are mutually exclusive '
-                     '(each owns a distinct train-loop path).')
+                     '--mixstyle / --dann / --irm / --vrex / --volpi / --advstyle are mutually '
+                     'exclusive (each owns a distinct train-loop path).')
     if cli_args.gpu_id is None and cli_args.legacy_gpu_id is not None:
         cli_args.gpu_id = cli_args.legacy_gpu_id
     # Must set before ANY torch CUDA call (e.g. torch.cuda.is_available in build_args),

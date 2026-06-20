@@ -165,6 +165,121 @@ def penalty_weight(iter_num, anneal_iters, full):
 # --------------------------------------------------------------------------- #
 # Volpi / Adversarial Data Augmentation (Volpi et al., NeurIPS 2018)           #
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# AdvStyle -- adversarial feature-statistic STYLE augmentation (our new method) #
+#   Lineage: MixStyle (random style mix) -> MaxStyle (adversarial style).       #
+#   EEG-MI rationale: the cross-subject shift lives largely in the per-channel  #
+#   feature statistics (mean / scale) -- a 'subject style'. Instead of MixStyle #
+#   randomly interpolating styles, we craft the WORST-CASE subject style via    #
+#   PGD/FGSM on SOURCE features and train the classifier to be invariant to it. #
+#   Strict zero-shot: style is crafted only on source batches; the target is    #
+#   never touched and inference is a plain (style-off) forward.                 #
+# --------------------------------------------------------------------------- #
+class StyleAttackHook:
+    """Stateful conv-output hook that injects an adversarial style shift.
+
+    On a feature map f[B, C, *spatial] it takes per-instance, per-channel statistics
+    mu, sig over the spatial dims, then re-styles:
+        f' = (f - mu)/sig * (sig + d_sig) + (mu + d_mu).
+    The shifts are parametrised in a dimensionless RATIO space r_mu, r_sig in
+    [-eps, eps]; the applied shift is r * (batch spread of that statistic), so the
+    perturbation is scaled to the style variation actually present in the source
+    batch. r_mu, r_sig are crafted by advstyle_craft (PGD/FGSM). Modes:
+      - 'off'    : identity (eval, and prob-gated clean batches)
+      - 'attack' : apply the current (lazily-initialised) r_mu, r_sig
+    Plain object (not nn.Module): holds no parameters and must NOT toggle with
+    model.train()/eval(); gating is the explicit `mode` flag.
+    """
+    def __init__(self, eps=1.0, random_init=True):
+        self.mode = 'off'
+        self.eps = eps
+        self.random_init = random_init
+        self.r_mu = None
+        self.r_sig = None
+        self.mu_scale = None
+        self.sig_scale = None
+
+    def reset(self):
+        self.r_mu = None
+        self.r_sig = None
+
+    def __call__(self, f):
+        if self.mode == 'off' or f.dim() < 3:
+            return f
+        dims = tuple(range(2, f.dim()))
+        mu = f.mean(dim=dims, keepdim=True)
+        sig = (f.var(dim=dims, keepdim=True, unbiased=False) + 1e-6).sqrt()
+        # Budget = how much this statistic naturally varies across the source batch.
+        self.mu_scale = mu.detach().std(dim=0, keepdim=True)
+        self.sig_scale = sig.detach().std(dim=0, keepdim=True)
+        if self.r_mu is None:                     # lazy init once batch shape is known
+            if self.random_init:
+                self.r_mu = torch.empty_like(mu).uniform_(-self.eps, self.eps).requires_grad_(True)
+                self.r_sig = torch.empty_like(sig).uniform_(-self.eps, self.eps).requires_grad_(True)
+            else:
+                self.r_mu = torch.zeros_like(mu).requires_grad_(True)
+                self.r_sig = torch.zeros_like(sig).requires_grad_(True)
+        d_mu = self.r_mu.clamp(-self.eps, self.eps) * self.mu_scale
+        d_sig = self.r_sig.clamp(-self.eps, self.eps) * self.sig_scale
+        f_norm = (f - mu) / sig
+        return f_norm * (sig + d_sig).clamp_min(1e-4) + (mu + d_mu)
+
+
+def install_style_hooks(model, n_layers=1, eps=1.0, random_init=True,
+                        conv_types=(nn.Conv2d, nn.Conv1d)):
+    """Attach a StyleAttackHook after the first `n_layers` conv modules of ANY backbone
+    (backbone-agnostic, no network edit -- same mechanism as install_mixstyle_hooks).
+    Returns (hooks, handles); the hooks are driven by advstyle_craft."""
+    hooks, handles, count = [], [], 0
+    for m in model.modules():
+        if isinstance(m, conv_types):
+            if count >= n_layers:
+                break
+            sh = StyleAttackHook(eps=eps, random_init=random_init)
+
+            def hook(mod, inp, out, _sh=sh):
+                return _sh(out)
+
+            handles.append(m.register_forward_hook(hook))
+            hooks.append(sh)
+            count += 1
+    return hooks, handles
+
+
+def advstyle_craft(model, x, y, criterion, hooks, eps, n_iter):
+    """Craft the worst-case style (r_mu, r_sig) per hook via PGD (n_iter>1) or FGSM
+    (n_iter==1), maximising CE on the SOURCE batch with the network frozen. Leaves the
+    hooks in 'attack' mode holding the (detached) crafted shifts, so the caller's next
+    forward trains the classifier on the worst-case subject style. Strict zero-shot:
+    only source x is used; the target is never seen."""
+    was_training = model.training
+    model.eval()                                  # freeze BN/dropout while crafting
+    for h in hooks:
+        h.mode = 'attack'
+        h.eps = eps
+        h.reset()
+    alpha = 2.0 * eps / max(n_iter, 1)
+    for _ in range(n_iter):
+        _, out = model(x)                         # hooks apply current r (alloc on step 0)
+        loss = criterion(out, y)
+        params = []
+        for h in hooks:
+            params += [h.r_mu, h.r_sig]
+        grads = torch.autograd.grad(loss, params)
+        gi = 0
+        for h in hooks:
+            r_mu = (h.r_mu.detach() + alpha * grads[gi].sign()).clamp(-eps, eps)
+            r_sig = (h.r_sig.detach() + alpha * grads[gi + 1].sign()).clamp(-eps, eps)
+            h.r_mu = r_mu.requires_grad_(True)
+            h.r_sig = r_sig.requires_grad_(True)
+            gi += 2
+    for h in hooks:                               # fix shifts as constants for the train forward
+        h.r_mu = h.r_mu.detach()
+        h.r_sig = h.r_sig.detach()
+    if was_training:
+        model.train()
+
+
 def volpi_perturb(model, x, y, criterion, gamma, n_iter, eta):
     """Craft fictitious worst-case samples x_adv that maximise
         CE(out(x_adv), y) - gamma * ||feat(x_adv) - feat(x_orig)||^2,
