@@ -129,6 +129,11 @@ def build_args(data_name, backbone, cli_args):
     args.manifold_source = getattr(cli_args, 'manifold_source', 'between_subject')
     args.chanmix_at = getattr(cli_args, 'chanmix_at', False)
     args.chanmix_rho = getattr(cli_args, 'chanmix_rho', 0.1)
+    args.swad = getattr(cli_args, 'swad', False)
+    args.swad_val_frac = getattr(cli_args, 'swad_val_frac', 0.2)
+    args.swad_ns = getattr(cli_args, 'swad_ns', 3)
+    args.swad_ne = getattr(cli_args, 'swad_ne', 6)
+    args.swad_r = getattr(cli_args, 'swad_r', 1.3)
     return args
 
 
@@ -324,6 +329,97 @@ def data_loader_zeroshot(Xs=None, Ys=None, Xt=None, Yt=None, args=None):
     return dset_loaders
 
 
+def _conformer_like(args):
+    # Backbones whose forward expects an explicit channel-dim via unsqueeze(3).permute,
+    # mirroring cal_acc_comb's branch (note 'Conformer' in 'DBConformer' is True).
+    return args.backbone == 'ADFCNN' or 'Conformer' in args.backbone or 'CTNet' in args.backbone
+
+
+def swad_eval_val_loss(loader, model, criterion, args):
+    """Mean source-held-out validation loss for the SWAD overfit-aware window criterion.
+    Strict zero-shot: this loader holds SOURCE trials only; the target is never seen."""
+    was_training = model.training
+    model.eval()
+    total, n = 0.0, 0
+    with torch.no_grad():
+        for inputs, labels in loader:
+            if args.data_env != 'local':
+                inputs = inputs.cuda()
+            if _conformer_like(args):
+                inputs = inputs.unsqueeze(3).permute(0, 3, 1, 2)
+            _, outputs = model(inputs)
+            bs = labels.size(0)
+            total += float(criterion(outputs, labels)) * bs
+            n += bs
+    if was_training:
+        model.train()
+    return total / max(n, 1)
+
+
+def swad_select_window(losses, ns, ne, r):
+    """Overfit-aware window [ts, te] (inclusive) over per-epoch source-val losses.
+    Mirrors SWAD's LossValley (Cha et al. 2021): start (ts) once the loss bottoms out
+    (the oldest entry of an Ns-window is its minimum); stop (te) once the minimum over an
+    Ne-window exceeds r * loss(ts) (overfit onset). If it never converges in-criterion,
+    fall back to averaging the final Ns snapshots."""
+    T = len(losses)
+    if T == 0:
+        return 0, -1
+    ts = None
+    for i in range(ns - 1, T):
+        window = losses[i - ns + 1:i + 1]
+        if min(window) == window[0]:
+            ts = i - ns + 1
+            break
+    if ts is None:
+        ts = max(0, T - ns)
+    threshold = losses[ts] * r
+    te = T - 1
+    for j in range(ts + ne - 1, T):
+        if min(losses[j - ne + 1:j + 1]) > threshold:
+            te = j
+            break
+    return ts, te
+
+
+def swad_average_states(states):
+    """Element-wise mean of a list of state_dicts (float tensors only; ints copied)."""
+    ref = states[0]
+    avg = {}
+    for k, v in ref.items():
+        if v.is_floating_point():
+            acc = torch.zeros_like(v, dtype=torch.float64)
+            for s in states:
+                acc += s[k].to(torch.float64)
+            avg[k] = (acc / len(states)).to(v.dtype)
+        else:
+            avg[k] = v.clone()
+    return avg
+
+
+def swad_update_bn(loader, model, args):
+    """Recompute BatchNorm running stats for the averaged weights via a cumulative
+    forward pass over the SOURCE-train loader (averaged BN stats are otherwise stale)."""
+    momenta = {}
+    for m in model.modules():
+        if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)):
+            m.reset_running_stats()
+            momenta[m] = m.momentum
+            m.momentum = None  # cumulative moving average
+    if not momenta:
+        return
+    model.train()
+    with torch.no_grad():
+        for inputs, _labels in loader:
+            if args.data_env != 'local':
+                inputs = inputs.cuda()
+            if _conformer_like(args):
+                inputs = inputs.unsqueeze(3).permute(0, 3, 1, 2)
+            model(inputs)
+    for m, mom in momenta.items():
+        m.momentum = mom
+
+
 def train_target(args):
     run_cwd = os.getcwd()
     try:
@@ -338,8 +434,36 @@ def train_target(args):
         args.feature_deep_dim = conformer_feature_dim(args.time_sample_num, emb_size=40)
     if args.backbone == 'FBCNet':
         args.nBands = 2 if args.chn % 2 == 0 or args.data_name == 'BNCI2015001' else 1
+    swad_val_loader = None
+    if getattr(args, 'swad', False):
+        # Hold out a stratified source slice for the SWAD window criterion (strict
+        # zero-shot: target untouched). Excluded from training and BN recompute.
+        rng = np.random.RandomState(args.SEED)
+        y_flat = y_src.reshape(-1)
+        val_idx = []
+        for c in np.unique(y_flat):
+            c_idx = np.where(y_flat == c)[0]
+            rng.shuffle(c_idx)
+            n_val = max(1, int(round(len(c_idx) * args.swad_val_frac)))
+            val_idx.extend(c_idx[:n_val].tolist())
+        val_idx = np.array(sorted(val_idx))
+        tr_mask = np.ones(len(y_flat), dtype=bool)
+        tr_mask[val_idx] = False
+        X_val, y_val = X_src[val_idx], y_flat[val_idx]
+        X_src, y_src = X_src[tr_mask], y_flat[tr_mask]
+        args.log.record('[SWAD] source split: train={} val={} (val_frac={})'.format(
+            len(y_src), len(y_val), args.swad_val_frac))
     print('X_src, y_src, X_tar, y_tar:', X_src.shape, y_src.shape, X_tar.shape, y_tar.shape)
     dset_loaders = data_loader_zeroshot(X_src, y_src, X_tar, y_tar, args)
+    if getattr(args, 'swad', False):
+        Xv = torch.from_numpy(X_val).to(torch.float32)
+        yv = torch.from_numpy(y_val.reshape(-1)).to(torch.long)
+        if 'EEGNet' in args.backbone or 'deep' in args.backbone or 'shallow' in args.backbone:
+            Xv = Xv.unsqueeze(3).permute(0, 3, 1, 2)
+        if args.data_env != 'local':
+            Xv, yv = Xv.to(args.device), yv.to(args.device)
+        swad_val_loader = Data.DataLoader(Data.TensorDataset(Xv, yv),
+                                          batch_size=args.batch_size * 3, shuffle=False, drop_last=False)
     # network selection
     if args.backbone == 'EEGNet':
         netF, netC = backbone_net(args, return_type='xy')
@@ -389,6 +513,7 @@ def train_target(args):
         args.log.record('[chanmix-AT] rho={} (Frobenius budget on per-sample channel-mix E in R^{}x{})'.format(
             args.chanmix_rho, args.chn, args.chn))
     iter_num = 0
+    swad_losses, swad_states = [], []
     base_network.train()
     while iter_num < max_iter:
         try:
@@ -428,6 +553,18 @@ def train_target(args):
             # pre-committed operating point, identical for every backbone.
             log_str = 'Task: {}, Iter:{}/{}; Train Loss = {:.4f}'.format(args.task_str, int(iter_num // len(dset_loaders["source"])), int(max_iter // len(dset_loaders["source"])), classifier_loss.item())
             args.log.record(log_str)
+            if getattr(args, 'swad', False):
+                # Dense per-epoch snapshot + source-val loss for overfit-aware averaging.
+                swad_losses.append(swad_eval_val_loss(swad_val_loader, base_network, criterion, args))
+                swad_states.append({k: v.detach().cpu().clone() for k, v in base_network.state_dict().items()})
+                base_network.train()
+    if getattr(args, 'swad', False) and len(swad_states) > 0:
+        ts, te = swad_select_window(swad_losses, args.swad_ns, args.swad_ne, args.swad_r)
+        window_states = swad_states[ts:te + 1]
+        base_network.load_state_dict(swad_average_states(window_states))
+        swad_update_bn(dset_loaders["Source"], base_network, args)  # source-train only
+        args.log.record('[SWAD] window ts={} te={} of {} snapshots (n_avg={}); val_loss ts={:.4f} te={:.4f}'.format(
+            ts, te, len(swad_losses), len(window_states), swad_losses[ts], swad_losses[te]))
     base_network.eval()
     acc_t_te, _ = cal_acc_comb(dset_loaders["Target"], base_network, args=args)  # strict zero-shot, final epoch only
     print('Test Acc = {:.2f}%'.format(acc_t_te))
@@ -444,6 +581,8 @@ def train_target(args):
     run_dir = os.path.join(runs_root, str(args.data_name))
     os.makedirs(run_dir, exist_ok=True)
     ckpt_tag = '' if args.align else '_noEA'
+    if getattr(args, 'swad', False):
+        ckpt_tag += '_swad'
     torch.save(base_network.state_dict(),
                os.path.join(run_dir, '{}_S{}_seed{}{}.ckpt'.format(args.backbone, args.idt, args.SEED, ckpt_tag)))
     gc.collect()
@@ -485,6 +624,18 @@ if __name__ == '__main__':
                         help='Channel-mixing AT: perturb x -> (I+E)x, E in R^{CxC}, ||E||_F<=rho (strict zero-shot, source-only).')
     parser.add_argument('--chanmix-rho', type=float, default=0.1,
                         help='Frobenius-norm budget on the per-sample channel-mix matrix E.')
+    parser.add_argument('--swad', action='store_true',
+                        help='Faithful SWAD (Cha et al. 2021): dense weight averaging over an '
+                             'overfit-aware window picked by SOURCE-held-out validation loss. '
+                             'Strict zero-shot: target is never touched.')
+    parser.add_argument('--swad-val-frac', type=float, default=0.2,
+                        help='Fraction of source trials held out (stratified) for the SWAD window criterion.')
+    parser.add_argument('--swad-ns', type=int, default=3, help='SWAD optimum patience N_s (in epochs).')
+    parser.add_argument('--swad-ne', type=int, default=6, help='SWAD overfit patience N_e (in epochs).')
+    parser.add_argument('--swad-r', type=float, default=1.3, help='SWAD tolerance ratio r.')
+    parser.add_argument('--summary-csv', default='results/loso_zeroshot_summary.csv',
+                        help='Output CSV for the per-(dataset,backbone) summary (use a separate path '
+                             'for SWAD/DG runs so the ERM baseline is not overwritten).')
     cli_args = parser.parse_args()
     if cli_args.gpu_id is None and cli_args.legacy_gpu_id is not None:
         cli_args.gpu_id = cli_args.legacy_gpu_id
@@ -564,5 +715,6 @@ if __name__ == '__main__':
             for idx, value in enumerate(subject_mean):
                 row[f's{idx}'] = value
             summary_rows.append(row)
-            os.makedirs('results', exist_ok=True)
-            pd.DataFrame(summary_rows).to_csv('results/loso_zeroshot_summary.csv', index=False)
+            summary_csv = getattr(cli_args, 'summary_csv', 'results/loso_zeroshot_summary.csv')
+            os.makedirs(os.path.dirname(summary_csv) or '.', exist_ok=True)
+            pd.DataFrame(summary_rows).to_csv(summary_csv, index=False)
