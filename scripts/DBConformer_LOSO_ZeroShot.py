@@ -161,6 +161,8 @@ def build_args(data_name, backbone, cli_args):
     args.advstyle_fgsm = getattr(cli_args, 'advstyle_fgsm', False)
     args.advstyle_p = getattr(cli_args, 'advstyle_p', 0.5)
     args.advstyle_layers = getattr(cli_args, 'advstyle_layers', 1)
+    args.advstyle_consistency = getattr(cli_args, 'advstyle_consistency', False)
+    args.advstyle_cons_lambda = getattr(cli_args, 'advstyle_cons_lambda', 1.0)
     return args
 
 
@@ -656,6 +658,7 @@ def train_target(args):
             if inputs_source.size(0) == 1:
                 continue
         iter_num += 1
+        style_attacked = False  # AdvStyle: whether a worst-case style was crafted this batch
         if 'ADFCNN' in args.backbone or 'Conformer' in args.backbone or args.backbone == 'DBConformer':
             inputs_source = inputs_source.unsqueeze_(3)
             inputs_source = inputs_source.permute(0, 3, 1, 2)
@@ -681,6 +684,7 @@ def train_target(args):
             if torch.rand(1, device=inputs_source.device).item() < args.advstyle_p:
                 advstyle_craft(base_network, inputs_source, labels_source, criterion, style_hooks,
                                args.advstyle_eps, 1 if args.advstyle_fgsm else args.advstyle_iter)
+                style_attacked = True
         features_source, outputs_source = base_network(inputs_source)
         # ---- DG loss assembly (default = plain CE; one DG branch at most) ----
         if getattr(args, 'dann', False):
@@ -708,6 +712,20 @@ def train_target(args):
             else:
                 beta = penalty_weight(iter_num, args.vrex_anneal_iters, args.vrex_beta)
                 classifier_loss = mean_ce + beta * vrex_penalty(ce_list)
+        elif getattr(args, 'advstyle', False) and getattr(args, 'advstyle_consistency', False) and style_attacked:
+            # Content-preserving variant: learn the TASK from CLEAN features (CE on clean),
+            # and use the worst-case style only to enforce prediction INVARIANCE (KL), never
+            # to relabel. Motivated by Iter-1: in EEG-MI the feature statistics (mu,sig) ARE
+            # the discriminative ERD/ERS signal, so CE-on-styled attacks content. outputs_source
+            # above is the STYLED forward (hooks left in attack mode after craft).
+            for _h in style_hooks:
+                _h.mode = 'off'
+            _, out_clean = base_network(inputs_source)
+            ce_clean = criterion(out_clean, labels_source)
+            logp_styled = torch.log_softmax(outputs_source, dim=1)
+            p_clean = torch.softmax(out_clean.detach(), dim=1)
+            cons = torch.nn.functional.kl_div(logp_styled, p_clean, reduction='batchmean')
+            classifier_loss = ce_clean + args.advstyle_cons_lambda * cons
         else:
             classifier_loss = criterion(outputs_source, labels_source)
         optimizer_f.zero_grad()
@@ -863,6 +881,12 @@ if __name__ == '__main__':
     parser.add_argument('--advstyle-p', type=float, default=0.5, help='Per-batch probability of applying the style attack.')
     parser.add_argument('--advstyle-layers', type=int, default=1,
                         help='Apply the style attack after the first N conv layers of the backbone.')
+    parser.add_argument('--advstyle-consistency', action='store_true',
+                        help='Content-preserving AdvStyle: CE on the CLEAN forward + KL(clean||styled) '
+                             'invariance instead of CE on the styled forward (the worst-case style never '
+                             'relabels). For EEG where (mu,sig) carry the discriminative signal.')
+    parser.add_argument('--advstyle-cons-lambda', type=float, default=1.0,
+                        help='Weight of the style-invariance KL term in --advstyle-consistency.')
     parser.add_argument('--summary-csv', default='results/loso_zeroshot_summary.csv',
                         help='Output CSV for the per-(dataset,backbone) summary (use a separate path '
                              'for SWAD/DG runs so the ERM baseline is not overwritten).')
