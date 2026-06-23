@@ -36,7 +36,9 @@ def registry(root: Path) -> dict:
                      fit=mci / "regbound_kcurve_fit.csv",
                      persubj=cov / "covstyle_results.csv", dist="manifold_dist")
     for ds, ch, par in [("BNCI2014_009", 16, "P300"), ("BNCI2015_003", 8, "P300"),
-                        ("Nakanishi2015", 8, "SSVEP"), ("Kalunga2016", 8, "SSVEP")]:
+                        ("Nakanishi2015", 8, "SSVEP"), ("Kalunga2016", 8, "SSVEP"),
+                        ("MAMEM3", 14, "SSVEP"),
+                        ("Cho2017", 64, "MI"), ("PhysionetMI", 64, "MI")]:
         d = rb / ds
         R[ds] = dict(paradigm=par, channels=ch,
                      summary=d / "registration_summary.csv",

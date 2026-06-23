@@ -237,6 +237,7 @@ def fig_C(ab_rows, ax):
     short_names = {
         "BNCI2014001": "B001", "BNCI2014002": "B002",
         "BNCI2014004": "B004", "BNCI2015001": "B501",
+        "PhysionetMI": "PhysNet", "Cho2017": "Cho17",
         "Nakanishi2015": "Nak15", "Kalunga2016": "Kal16", "MAMEM3": "MAM3",
         "BNCI2014_009": "B009", "BNCI2015_003": "B503",
     }

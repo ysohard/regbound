@@ -73,6 +73,9 @@ class FastGeometry:
         self.invsqrt_mean = spd_invsqrt(self.mean)
         self.canon = np.einsum("ij,njk,kl->nil", self.invsqrt_mean, covs, self.invsqrt_mean)
         self.class_means = {int(k): _mean(covs[labels == k]) for k in np.unique(labels)}
+        # Precompute tangent features at identity for canon (cached across LOSO folds for MI/SSVEP).
+        # tangent_features is imported at module level; calling here avoids 10k+ log maps per fold.
+        self.canon_feat = tangent_features(self.canon, np.eye(covs.shape[-1]))
 
 
 # ---------------------------------------------------------------- covariance representations
@@ -168,7 +171,8 @@ def evaluate_target(geometry: dict[int, SubjectGeometry], target: int, classes: 
     baseline_acc = _bacc(lda_base, tangent_features(covs, prior_mean), y)
 
     # registered-source LDA (each source whitened by own mean) -> used for all RA evals
-    reg_feat = tangent_features(np.concatenate([geometry[s].canon for s in sources], axis=0), eye)
+    # canon_feat already has the tangent log at eye precomputed; just stack across sources.
+    reg_feat = np.vstack([geometry[s].canon_feat for s in sources])
     lda_reg = _lda(reg_feat, source_y, uniform_prior)
 
     # E2 oracle RA (target whitened by its OWN mean; ceiling, non-strict)
