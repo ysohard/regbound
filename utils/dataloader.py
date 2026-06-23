@@ -248,6 +248,15 @@ def data_process(args, dataset):
         sample_rate = 256
         ch_num = 8
         class_num = 2
+    elif dataset == 'Kalunga2016':
+        paradigm = 'SSVEP'
+        num_subjects = 12
+        sample_rate = 256
+        ch_num = 8
+        # Normalize ADC units to μV scale: per-trial per-channel z-score (do not modify .npy)
+        mu = X.mean(axis=-1, keepdims=True)
+        sigma = X.std(axis=-1, keepdims=True) + 1e-8
+        X = (X - mu) / sigma
 
     le = preprocessing.LabelEncoder()
     y = le.fit_transform(y)

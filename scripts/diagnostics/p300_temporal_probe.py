@@ -35,6 +35,11 @@ REPEATS = 10                                 # random draws per k
 
 DATASETS = ["BNCI2014_009", "BNCI2015_003"]
 
+# Subjects to exclude per dataset (amplitude outliers confirmed by visual inspection).
+EXCLUDED_SUBJECTS: dict[str, frozenset] = {
+    "BNCI2015_003": frozenset({3, 4}),  # S3=821k μV, S4=122k μV — rest <150 μV
+}
+
 
 # ------------------------------------------------------------------ helpers
 def _write_csv(path: Path, rows: list[dict]) -> None:
@@ -95,13 +100,19 @@ def run_dataset(dataset: str, data_root: Path, out_root: Path) -> None:
     out_dir = out_root / dataset
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    n_subj = meta["n_subjects"]
+    if dataset in EXCLUDED_SUBJECTS:
+        excl = EXCLUDED_SUBJECTS[dataset]
+        mask = ~np.isin(subjects, list(excl))
+        X, labels, subjects = X[mask], labels[mask], subjects[mask]
+        print(f"[temporal] excluded subjects {sorted(excl)} from {dataset} (amplitude outliers)", flush=True)
+
+    subj_ids = sorted(set(subjects.tolist()))
     rng = np.random.default_rng(42)
 
     subj_rows, k_rows = [], []
     source_only_accs, oracle_accs = [], []
 
-    for test_s in range(n_subj):
+    for test_s in subj_ids:
         src_mask = subjects != test_s
         tgt_mask = subjects == test_s
         X_src, y_src = X[src_mask], labels[src_mask]
@@ -171,7 +182,7 @@ def run_dataset(dataset: str, data_root: Path, out_root: Path) -> None:
         "dataset": dataset,
         "paradigm": meta["paradigm"],
         "n_channels": meta["n_channels"],
-        "n_subjects": n_subj,
+        "n_subjects": len(subj_ids),
         "baseline_mean": round(floor, 4),
         "oracle_temporal_mean": round(oracle_mean, 4),
         "oracle_mean_gain": round(oracle_gain_mean, 4),

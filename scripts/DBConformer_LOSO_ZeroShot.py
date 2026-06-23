@@ -685,6 +685,10 @@ def train_target(args):
                 advstyle_craft(base_network, inputs_source, labels_source, criterion, style_hooks,
                                args.advstyle_eps, 1 if args.advstyle_fgsm else args.advstyle_iter)
                 style_attacked = True
+        # NOTE (Iter-7, reverted): freezing BN on the styled forward (BN-safe) was tested and
+        # HURT -- it destroyed the hard-dataset gain (2014004 +2.07 -> -0.29), confirming the
+        # styled forward's BN update is part of the regularization mechanism. So BN stays in
+        # train mode here (the styled stats SHOULD flow into BN, MixStyle-style).
         features_source, outputs_source = base_network(inputs_source)
         # ---- DG loss assembly (default = plain CE; one DG branch at most) ----
         if getattr(args, 'dann', False):
