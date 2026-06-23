@@ -106,6 +106,12 @@ def filterbank_covs(X: np.ndarray, sfreq: float, freqs: list[float], harmonics: 
     return covs
 
 
+def mi_covs(X: np.ndarray, sfreq: float, fmin: float, fmax: float) -> np.ndarray:
+    """MI: single broadband (fmin-fmax) bandpass + per-trial LWF covariance. Label-free."""
+    Xf = _bandpass(X, sfreq, fmin, fmax)
+    return np.array([_lwf_cov(Xf[i]) for i in range(len(Xf))])
+
+
 def erp_covs_zeroshot(epochs: dict[int, np.ndarray], labels: dict[int, np.ndarray],
                       sources: list[int], target: int) -> dict[int, np.ndarray]:
     """P300: fit ERPCovariances prototypes on SOURCE labels only, transform every subject (incl target)."""
@@ -181,7 +187,10 @@ def evaluate_target(geometry: dict[int, SubjectGeometry], target: int, classes: 
         is_oracle = k < 0 or k >= n
         if is_oracle:
             ref = _mean(covs)
-            k_acc["all"] = _bacc(lda_reg, tangent_features(recenter(covs, ref), eye), y)
+            oracle_val = _bacc(lda_reg, tangent_features(recenter(covs, ref), eye), y)
+            k_acc["all"] = oracle_val
+            if k >= n > 0:
+                k_acc[str(k)] = oracle_val  # not enough trials: fall back to oracle
         else:
             # A1: label-free reference — _kshot_ref takes no y argument
             accs = [_bacc(lda_reg, tangent_features(recenter(covs, _kshot_ref(covs, k, rng)), eye), y)
@@ -272,16 +281,28 @@ def load_paradigm(dataset: str, data_root: Path):
 
 
 def build_geometry(dataset, X, y, subjects, meta, sources, target):
-    """Return {subject: SubjectGeometry}. SSVEP prebuilt-once-compatible; P300 fold-dependent."""
+    """Return {subject: FastGeometry}. SSVEP/MI prebuilt-once-compatible; P300 fold-dependent."""
     subj_ids = sorted(np.unique(subjects).tolist())
-    if meta["paradigm"] == "SSVEP":
+    paradigm = meta["paradigm"]
+    if paradigm == "SSVEP":
+        # freqs key: handle both "freqs" and "freqs_hz" (MAMEM3 uses the latter)
+        freqs = meta.get("freqs", meta.get("freqs_hz"))
         geom = {}
         for s in subj_ids:
             m = subjects == s
-            covs = filterbank_covs(X[m], meta["sfreq"], meta["freqs"])
+            covs = filterbank_covs(X[m], meta["sfreq"], freqs)
             geom[s] = FastGeometry(covs, y[m])
         return geom
-    # P300: source-fit ERP prototypes, transform all
+    if paradigm in ("MotorImagery", "MI"):
+        # Broadband bandpass + LWF covariance; label-free, prebuilt-once-compatible.
+        fmin, fmax = meta.get("fmin", 8.0), meta.get("fmax", 32.0)
+        geom = {}
+        for s in subj_ids:
+            m = subjects == s
+            covs = mi_covs(X[m], meta["sfreq"], fmin, fmax)
+            geom[s] = FastGeometry(covs, y[m])
+        return geom
+    # P300: source-fit ERP prototypes, transform all (fold-dependent, cannot prebuilt)
     epochs = {s: X[subjects == s] for s in subj_ids}
     labs = {s: y[subjects == s] for s in subj_ids}
     covs_by_subj = erp_covs_zeroshot(epochs, labs, sources, target)
@@ -310,9 +331,9 @@ def main() -> None:
     print(f"[battery] {args.dataset} paradigm={meta['paradigm']} subjects={len(subj_ids)} "
           f"classes={len(classes)} uniform_prior={uniform_prior}", flush=True)
 
-    # SSVEP: build geometry once and reuse; P300: rebuild per fold.
+    # SSVEP/MI: covariances are label-free → build once and reuse; P300: rebuild per fold.
     prebuilt = None
-    if meta["paradigm"] == "SSVEP":
+    if meta["paradigm"] in ("SSVEP", "MotorImagery", "MI"):
         prebuilt = build_geometry(args.dataset, X, y, subjects, meta, subj_ids, subj_ids[0])
 
     rows = []
