@@ -55,12 +55,21 @@ EXCLUDED_SUBJECTS: dict[str, frozenset] = {
 }
 
 
+ALIGN = "ra"  # set in main(); "ra"=log-Euclidean mean reference (default), "ea"=Euclidean Alignment
+
+
 def _mean(covs: np.ndarray) -> np.ndarray:
-    """Log-Euclidean barycenter: one-shot (no affine-invariant fixed-point iteration), stable and fast
-    at the high dimensions of the SSVEP filterbank (96-d) and P300 ERP (48-d) covariances. RA recentering
-    by this reference is the log-Euclidean alignment variant -- a standard, valid Riemannian reference."""
+    """Reference barycenter for alignment, switched by module-global ALIGN.
+    ALIGN='ra' (default): log-Euclidean barycenter -- one-shot (no affine-invariant fixed-point
+      iteration), stable and fast at the high dimensions of the SSVEP filterbank (96-d) and P300 ERP
+      (48-d) covariances. RA recentering by this reference is the log-Euclidean alignment variant.
+    ALIGN='ea': Euclidean (arithmetic) mean -- Euclidean Alignment (He & Wu 2020). Sum of SPD is SPD so
+      spd_invsqrt is valid; coincides with the log-Euclidean mean for a single matrix (so EA==RA at k=1)."""
+    covs = np.asarray(covs)
+    if ALIGN == "ea":
+        return covs.mean(axis=0)
     from pyriemann.utils.mean import mean_logeuclid
-    return mean_logeuclid(np.asarray(covs))
+    return mean_logeuclid(covs)
 
 
 class FastGeometry:
@@ -320,7 +329,13 @@ def main() -> None:
     p.add_argument("--results-dir", default="results")
     p.add_argument("--subjects", default=None, help="Optional target subset for smoke (still uses all as sources).")
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--align", choices=["ra", "ea"], default="ra",
+                   help="Reference estimator: ra=log-Euclidean mean (default, byte-identical to prior runs), "
+                        "ea=Euclidean Alignment (He & Wu 2020). Both label-free (A1 guard intact).")
     args = p.parse_args()
+
+    global ALIGN
+    ALIGN = args.align
 
     data_root = Path(args.data_root).resolve()
     X, y, subjects, meta, classes = load_paradigm(args.dataset, data_root)
@@ -333,7 +348,7 @@ def main() -> None:
     subj_ids = sorted(np.unique(subjects).tolist())
     targets = [int(s) for s in args.subjects.split(",")] if args.subjects else subj_ids
     print(f"[battery] {args.dataset} paradigm={meta['paradigm']} subjects={len(subj_ids)} "
-          f"classes={len(classes)} uniform_prior={uniform_prior}", flush=True)
+          f"classes={len(classes)} uniform_prior={uniform_prior} align={ALIGN}", flush=True)
 
     # SSVEP/MI: covariances are label-free → build once and reuse; P300: rebuild per fold.
     prebuilt = None
@@ -352,7 +367,8 @@ def main() -> None:
               f"single={row['best_singletrial_acc']:.3f} k10={row['acc_k10']:.3f} "
               f"dist={row['covariate_dist']:.2f} swap={row['is_swap']}", flush=True)
 
-    out_dir = Path(args.results_dir) / "diagnostics" / "regbound" / args.dataset
+    sub = "regbound" if ALIGN == "ra" else "regbound_ea"
+    out_dir = Path(args.results_dir) / "diagnostics" / sub / args.dataset
     ensure_dir(out_dir)
     write_csv(out_dir / "registration_results.csv", rows)
     write_csv(out_dir / "registration_summary.csv", [summarize_registration(args.dataset, rows)])

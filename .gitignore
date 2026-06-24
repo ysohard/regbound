@@ -20,3 +20,10 @@ papers/
 # MCID zero-shot exploration scratch (kept local, not part of the codebase)
 docs/
 scripts/diagnostics/mcid_*_probe.py
+# ...except the probes the tracked regbound line imports / depends on for reproducibility:
+#   - mcid_channel_invariance_probe: imported by regbound_signature_battery / covstyle / filterbank / style_sensitivity
+#   - mcid_registration_probe: produces the 4-MI registration_summary.csv consumed by regbound_synthesis
+#   - mcid_registration_kcurve_probe: carries the E1/E2 --align {ra,ea,lera} k-curve logic
+!scripts/diagnostics/mcid_channel_invariance_probe.py
+!scripts/diagnostics/mcid_registration_probe.py
+!scripts/diagnostics/mcid_registration_kcurve_probe.py
