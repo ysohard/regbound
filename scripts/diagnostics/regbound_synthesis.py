@@ -4,7 +4,13 @@
 Ingests the per-dataset registration battery outputs (MI from the legacy mcid_probe, P300/SSVEP from the
 new regbound battery) and the k-curve power-law fits, and assembles the paper's headline tables:
 
-  S1  master table : paradigm, channels, floor, oracle RA gain, single-trial gain, recovery, k1_floor, rate p, R2
+  S1  master table : paradigm, channels, estimator, floor, oracle alignment gain, single-trial gain, recovery,
+        k1_floor, rate p, R2.
+        NOTE on estimator: the 4 original MI rows come from the legacy mcid_probe, whose shared
+        riemannian_mean is buggy and returns the ARITHMETIC mean -> those rows are Euclidean Alignment (EA),
+        not Riemannian. Battery rows (Cho2017/PhysionetMI/SSVEP/P300) use genuine log-Euclidean RA. EA and RA
+        agree to <0.7pp on MI (see results/diagnostics/e2_ea_vs_ra.csv), so numbers/conclusions are unchanged;
+        the 'estimator' column keeps the labelling honest.
       + dimension-scaling test: does the strict single-trial floor (k1_floor) drop as montage dimension grows,
         and does oracle RA recover a gap in EVERY paradigm (registration is the cross-paradigm lever)?
   AB  failure decomposition (Theorem 2) : per dataset, Spearman(covariate-distance, accuracy) -- the mode-A
@@ -31,7 +37,8 @@ def registry(root: Path) -> dict:
     rb = root / "results/diagnostics/regbound"
     R = {}
     for ds, ch in [("BNCI2014001", 22), ("BNCI2014002", 15), ("BNCI2014004", 3), ("BNCI2015001", 13)]:
-        R[ds] = dict(paradigm="MI", channels=ch,
+        # legacy mcid_probe: shared riemannian_mean is buggy -> arithmetic mean -> this is EA, not RA.
+        R[ds] = dict(paradigm="MI", channels=ch, estimator="EA",
                      summary=mci / "registration_summary.csv",
                      fit=mci / "regbound_kcurve_fit.csv",
                      persubj=cov / "covstyle_results.csv", dist="manifold_dist")
@@ -40,7 +47,8 @@ def registry(root: Path) -> dict:
                         ("MAMEM3", 14, "SSVEP"),
                         ("Cho2017", 64, "MI"), ("PhysionetMI", 64, "MI")]:
         d = rb / ds
-        R[ds] = dict(paradigm=par, channels=ch,
+        # battery uses genuine log-Euclidean mean -> RA.
+        R[ds] = dict(paradigm=par, channels=ch, estimator="RA",
                      summary=d / "registration_summary.csv",
                      fit=d / "regbound_kcurve_fit.csv",
                      persubj=d / "registration_results.csv", dist="covariate_dist")
@@ -88,6 +96,7 @@ def main() -> None:
         meaningful = ogain > 0.015
         s1 = {
             "dataset": ds, "paradigm": cfg["paradigm"], "channels": cfg["channels"],
+            "estimator": cfg["estimator"],
             "n_subjects": summ.get("n_subjects", ""),
             "floor": round(floor, 4),
             "oracle_reg": round(fnum(summ["oracle_reg_mean"]), 4),
@@ -140,9 +149,9 @@ def main() -> None:
 
     # --- dimension-scaling test (Theorem 1 corollary): floor / rate vs montage dimension ---
     print("\n## S1 master table (registration-bound across paradigms)")
-    print(f"{'dataset':14} {'par':5} {'ch':>3} {'floor':>6} {'orac+':>7} {'%head':>6} {'1tr+':>7} {'k1flr':>7} {'p':>5} {'R2':>6}")
+    print(f"{'dataset':14} {'par':5} {'est':>3} {'ch':>3} {'floor':>6} {'orac+':>7} {'%head':>6} {'1tr+':>7} {'k1flr':>7} {'p':>5} {'R2':>6}")
     for r in s1_rows:
-        print(f"{r['dataset']:14} {r['paradigm']:5} {r['channels']:>3} {r['floor']:>6} "
+        print(f"{r['dataset']:14} {r['paradigm']:5} {r['estimator']:>3} {r['channels']:>3} {r['floor']:>6} "
               f"{r['oracle_gain']:>+7} {r['oracle_gain_pct_headroom']:>6} {r['singletrial_gain']:>+7} "
               f"{r['k1_floor']!s:>7} {r['rate_p']!s:>5} {r['loglog_r2']!s:>6}")
     have_fit = [r for r in s1_rows if r.get("reg_meaningful") == 1 and isinstance(r["k1_floor"], (int, float))]
@@ -154,9 +163,10 @@ def main() -> None:
               f"{rho:+.3f} (p={pv:.3f})  -> negative = higher-dim montage leaves less recoverable single-trial.")
     pos = sum(1 for r in s1_rows if r["oracle_gain"] > 0.015)
     strong = sum(1 for r in s1_rows if r["oracle_gain_pct_headroom"] > 0.15)
-    print(f"[lever] oracle RA recovers a real gap (>0.015) in {pos}/{len(s1_rows)} datasets; "
-          f">15% of headroom in {strong}/{len(s1_rows)}. Registration is paradigm-DEPENDENT: strong in "
-          f"covariance-borne MI, weaker/absent in time-locked P300 / freq-tagged SSVEP.")
+    print(f"[lever] oracle alignment (RA=log-euclid battery / EA=legacy 4-MI, est column) recovers a real "
+          f"gap (>0.015) in {pos}/{len(s1_rows)} datasets; >15% of headroom in {strong}/{len(s1_rows)}. "
+          f"Registration is paradigm-DEPENDENT: strong in covariance-borne MI, weaker/absent in time-locked "
+          f"P300 / freq-tagged SSVEP.")
     print("\n## A/B decomposition (Theorem 2)")
     for r in ab_rows:
         print(f"  {r['dataset']:14} {r['paradigm']:5} spearman(dist,acc)={r.get('spearman_dist_acc','--')!s:>7} "

@@ -4,7 +4,8 @@
 Generates three publication-ready figure panels from the synthesis CSVs:
 
   Fig A  Oracle gain bar chart grouped by paradigm (S1 master table)
-  Fig B  Cross-paradigm k-curve: recovery fraction vs k (unlabeled spatial RA)
+  Fig B  Cross-paradigm k-curve: recovery fraction vs k (unlabeled spatial alignment; battery=RA,
+         4 original MI=EA via legacy mcid_probe, EA≈RA<0.7pp)
          + temporal P300 k-curve for comparison (sign-flip dissociation)
   Fig C  A/B Spearman(dist, acc) bar chart per dataset
 
@@ -166,8 +167,8 @@ def fig_A(s1_rows, ax):
     ax.axhline(0, color="k", linewidth=0.6)
     for xp in sep_positions:
         ax.axvline(xp, color="gray", linewidth=0.8, linestyle="--", alpha=0.5)
-    ax.set_ylabel("Oracle RA gain (% headroom)", fontsize=8)
-    ax.set_title("(A) Spatial registration gain by paradigm", fontsize=9, loc="left")
+    ax.set_ylabel("Oracle alignment gain (% headroom)", fontsize=8)
+    ax.set_title("(A) Spatial registration gain by paradigm (RA; 4 MI=EA≈RA)", fontsize=9, loc="left")
     handles = [mpatches.Patch(color=PAR_COLORS[p], label=p) for p in par_order if grouped[p]]
     ax.legend(handles=handles, fontsize=7, frameon=False)
     ax.spines[["top", "right"]].set_visible(False)
